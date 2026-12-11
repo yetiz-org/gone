@@ -429,13 +429,15 @@ func TestRunCLIFromConfigParallelMatchesSequential(t *testing.T) {
 			},
 		}
 		profile := &Profile{Name: "selected", Include: Selector{Paths: []string{"/selected"}}}
+		sequentialNames, _ := _ResolveSchemaNames(operations[1:])
 		sequential := _PreparedSet{
 			Operations:  operations,
-			SchemaNames: _ResolveSchemaNames(operations[1:]),
+			SchemaNames: sequentialNames,
 		}
+		parallelNames, _ := _ResolveSchemaNames(operations)
 		parallel := _PreparedSet{
 			Operations:  operations,
-			SchemaNames: _ResolveSchemaNames(operations),
+			SchemaNames: parallelNames,
 		}
 		opts := BuildOptions{Title: "API", Version: "1.0.0"}
 		sequentialBody, err := EmitYAML(_AssembleDocument(_ClonePreparedSet(sequential), profile, opts))

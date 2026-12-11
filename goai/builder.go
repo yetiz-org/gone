@@ -2,6 +2,7 @@ package goai
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
 	"sort"
@@ -82,6 +83,9 @@ func _AssembleDocument(prepared _PreparedSet, profile *Profile, opts BuildOption
 	schemaBld := newSchemaBuilder(doc.Components)
 	schemaBld.resolvedSchemaNames = prepared.SchemaNames
 	schemaBld.freezeSchemaNames = true
+	if prepared.EnumValues != nil {
+		schemaBld.enumValues = maps.Clone(prepared.EnumValues)
+	}
 
 	for _, preparedOp := range prepared.Operations {
 		ec := preparedOp.Candidate
@@ -92,8 +96,12 @@ func _AssembleDocument(prepared _PreparedSet, profile *Profile, opts BuildOption
 		ensurePathItem(doc, ec.Path)
 		op := buildOperation(preparedOp, schemaBld, opts.SuppressEmptySchemas)
 		doc.Paths[ec.Path].SetOperation(ec.Method, op)
+		if preparedOp.OperationDoc != nil {
+			doc._Errors = _AppendUniqueErrors(doc._Errors, preparedOp.OperationDoc._Errors...)
+		}
 	}
 
+	doc._Errors = _AppendUniqueErrors(doc._Errors, schemaBld.errs...)
 	normalizeDocumentSchemas(doc)
 
 	return doc

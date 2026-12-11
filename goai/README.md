@@ -336,6 +336,7 @@ Directive format:
 | `@goai.<directive>[index]` | `<directive payload>` scoped to the zero-based `@goai.endpoint` index |
 | `@goai.summary` | `summary text` |
 | `@goai.description` | `description line`; repeat to append lines |
+| `@goai.fragment` | `name` of a fragment registered with `RegisterFragment`; inserts its text into the description at this position |
 | `@goai.operationId` | `operation.id` |
 | `@goai.tag` | `TagName`; repeat for multiple tags |
 | `@goai.deprecated` | no arguments |
@@ -369,6 +370,57 @@ For common scalar fields, use directive tokens. For the full OpenAPI object
 surface, use compact JSON values on `schema=...`, `example=...`,
 `@goai.callback`, and `@goai.extension`; JSON may contain quoted strings
 with spaces, but each structured value must stay on one directive line.
+
+#### Values known only at startup
+
+Some allowed values and description text come from data the program assembles
+at startup, such as a set of plugin kinds. Register them once during package
+initialization instead of copying them into every tag and docstring:
+
+```go
+type UploadKind string
+
+func init() {
+    goai.RegisterEnum(func() []UploadKind { return catalog.UploadKinds() })
+    goai.RegisterFragment("upload-rules", func() string { return catalog.UploadRulesMarkdown() })
+}
+```
+
+```go
+type UploadRequest struct {
+    Kind UploadKind `json:"kind"` // enum comes from RegisterEnum
+}
+
+// Post POST /uploads
+//
+// @goai.description Creates an upload.
+// @goai.fragment upload-rules
+// @goai.param query kind mypkg.UploadKind required "Upload kind."
+// @goai.requestBody required application/json object "Upload." schemaType=UploadRequest
+```
+
+- `RegisterEnum[T]` applies to every schema built for the named string or
+  integer type `T` (`int`, `int32`, `int64`, `uint`, `uint32`, or `uint64`
+  kind), from reflection or from docstring source: struct fields,
+  `schemaType=`, `@goai.param` types, and pointer or slice elements of `T`.
+  An explicit `enum=` on a tag or directive replaces the registered values
+  for that one schema; without a registration, tags keep appending as before.
+- `@goai.fragment <name>` inserts the registered text where the directive
+  appears among `@goai.description` lines. Struct tags cannot reference
+  fragments.
+- goai calls each source while it prepares a build, including every runtime
+  `Handler` rebuild, and never reuses the result in a later build, so a
+  document shows the values current when it was built. Within one build the
+  result is reused; parallel profile assembly never calls the sources. Keep
+  sources deterministic and safe for concurrent use; when one is expensive or
+  performs I/O, cache it yourself, e.g. `RegisterEnum(sync.OnceValue(load))`.
+  Fragment text is inserted exactly as registered, blank lines and
+  indentation included.
+  A used enum without values, or an unregistered fragment name, makes
+  `Document.Err` non-nil; `EmitYAML`, `RunCLI`, `RunCLIFromConfig`, and the
+  runtime `Handler` then fail instead of emitting an incomplete spec.
+- Registration panics on a nil source, a duplicate registration, an unnamed
+  type such as plain `string`, or a fragment name containing blank space.
 
 Conventions:
 
@@ -687,6 +739,7 @@ overwriting hand-tuned prose. See [`examples/merge`](./examples/merge).
 | `Selector`       | Path / package / tag / profile rule set.                              |
 | `Classifier`     | Path → tag and acceptance-typename → security mapping.                |
 | `OperationDoc`   | Parsed `@goai.*` metadata for one handler method.                      |
+| `Document`       | Built OpenAPI document; `Err()` reports build problems that block emission. |
 | `OperationDocExtractor` | Hook used by Build/RunCLI for doc-comment fallback.            |
 | `LintReport`     | Result from `LintYAML`, including errors and path/operation counts.    |
 

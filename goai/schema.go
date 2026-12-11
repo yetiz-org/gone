@@ -39,6 +39,11 @@ type schemaBuilder struct {
 	// calling GOAISchemaName again.
 	resolvedSchemaNames map[reflect.Type]string
 	freezeSchemaNames   bool
+	// errs collects build problems, such as a registered enum without values, for the document being assembled.
+	errs []error
+	// enumValues memoizes registered enum values for one build; assembly starts from the values prepare resolved, so
+	// parallel profile assemblies do not call the registered sources again.
+	enumValues map[string][]any
 }
 
 // newSchemaBuilder returns a builder writing into the supplied components.
@@ -53,6 +58,7 @@ func newSchemaBuilder(components *Components) *schemaBuilder {
 		typeOfName:          map[string]reflect.Type{},
 		pkgOfName:           map[string]string{},
 		resolvedSchemaNames: map[reflect.Type]string{},
+		enumValues:          map[string][]any{},
 	}
 }
 
@@ -93,19 +99,19 @@ func (b *schemaBuilder) build(t reflect.Type) *Schema {
 	case reflect.Bool:
 		return &Schema{Type: "boolean"}
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32:
-		return &Schema{Type: "integer", Format: "int32"}
+		return b.registeredEnum(t, &Schema{Type: "integer", Format: "int32"})
 	case reflect.Int64:
-		return &Schema{Type: "integer", Format: "int64"}
+		return b.registeredEnum(t, &Schema{Type: "integer", Format: "int64"})
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32:
-		return &Schema{Type: "integer", Format: "int32"}
+		return b.registeredEnum(t, &Schema{Type: "integer", Format: "int32"})
 	case reflect.Uint64:
-		return &Schema{Type: "integer", Format: "int64"}
+		return b.registeredEnum(t, &Schema{Type: "integer", Format: "int64"})
 	case reflect.Float32:
 		return &Schema{Type: "number", Format: "float"}
 	case reflect.Float64:
 		return &Schema{Type: "number", Format: "double"}
 	case reflect.String:
-		return &Schema{Type: "string"}
+		return b.registeredEnum(t, &Schema{Type: "string"})
 	case reflect.Slice, reflect.Array:
 		// []byte → base64-encoded string.
 		if t.Elem().Kind() == reflect.Uint8 {
@@ -134,6 +140,16 @@ func (b *schemaBuilder) build(t reflect.Type) *Schema {
 	default:
 		return &Schema{}
 	}
+}
+
+// registeredEnum fills schema, the scalar schema of t, with the enum registered for t and records a problem when the
+// registered source yields no value.
+func (b *schemaBuilder) registeredEnum(t reflect.Type, schema *Schema) (filled *Schema) {
+	if err := _ApplyRegisteredEnum(schema, t.PkgPath(), t.Name(), b.enumValues); err != nil {
+		b.errs = _AppendUniqueErrors(b.errs, err)
+	}
+
+	return schema
 }
 
 func (b *schemaBuilder) jsonValueWrapperSchema(t reflect.Type) *Schema {
@@ -516,6 +532,10 @@ func applyGoaiTag(s *Schema, tag string) {
 			if value != "" {
 				prepareSchemaRefForSiblings(s)
 			}
+			if s._RegisteredEnum {
+				s.Enum, s._RegisteredEnum = nil, false
+			}
+
 			for _, v := range strings.Split(value, ",") {
 				s.Enum = append(s.Enum, strings.TrimSpace(v))
 			}

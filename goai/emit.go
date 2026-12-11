@@ -10,10 +10,14 @@ import (
 // EmitYAML serialises a Document into deterministic YAML bytes with two
 // space indentation. Stable output is mandatory because both file diff
 // tools and Merge3Way depend on byte-identical re-emission for unchanged
-// inputs.
+// inputs. A document whose Err reports build problems is not emitted.
 func EmitYAML(doc *Document) ([]byte, error) {
 	if doc == nil {
 		return nil, fmt.Errorf("goai: emit nil document")
+	}
+
+	if err := doc.Err(); err != nil {
+		return nil, err
 	}
 
 	var buf bytes.Buffer

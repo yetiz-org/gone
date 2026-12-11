@@ -1,5 +1,10 @@
 package goai
 
+import (
+	"errors"
+	"slices"
+)
+
 // This file models every Object defined by the OpenAPI Specification 3.0.3.
 //
 // The mapping is intentionally one-to-one with the spec so that emitted YAML
@@ -26,6 +31,36 @@ type Document struct {
 	Security     []map[string][]string  `yaml:"security,omitempty"`
 	ExternalDocs *ExternalDocumentation `yaml:"externalDocs,omitempty"`
 	Extensions   map[string]any         `yaml:",inline,omitempty"`
+
+	// _Errors collects problems found while building the document, such as a registered enum without values or an
+	// unknown docstring fragment; EmitYAML refuses to emit a document that has any.
+	_Errors []error
+}
+
+// Err reports the problems found while building doc, joined into one error, or nil when there are none. Documents
+// built by Build carry these problems instead of panicking; EmitYAML, RunCLI, RunCLIFromConfig, and Handler fail
+// with the same error.
+func (doc *Document) Err() (err error) {
+	if doc == nil {
+		return nil
+	}
+
+	return errors.Join(doc._Errors...)
+}
+
+// _AppendUniqueErrors appends each error in more whose message is not yet in errs, so one problem reported by many
+// schemas or operations appears once.
+func _AppendUniqueErrors(errs []error, more ...error) (merged []error) {
+	merged = errs
+	for _, err := range more {
+		if err == nil || slices.ContainsFunc(merged, func(existing error) bool { return existing.Error() == err.Error() }) {
+			continue
+		}
+
+		merged = append(merged, err)
+	}
+
+	return merged
 }
 
 // Info carries metadata about the API.
@@ -290,6 +325,10 @@ type Schema struct {
 	// Enumeration / fixed
 	Enum    []any `yaml:"enum,omitempty"`
 	Default any   `yaml:"default,omitempty"`
+
+	// _RegisteredEnum marks Enum as filled from RegisterEnum, so an explicit enum tag or option replaces it instead
+	// of appending.
+	_RegisteredEnum bool
 
 	// Composition
 	OneOf []*Schema `yaml:"oneOf,omitempty"`

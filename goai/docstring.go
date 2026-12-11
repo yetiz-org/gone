@@ -3,6 +3,7 @@ package goai
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/build"
 	"go/parser"
@@ -48,6 +49,10 @@ type OperationDoc struct {
 	Operation          Operation
 	Schemas            map[string]*Schema
 	SchemaPackages     map[string]string
+
+	// _Errors collects problems found while parsing the doc comment, such as an unknown fragment or a registered
+	// enum without values; Build copies them into the Document of every operation that uses this doc.
+	_Errors []error
 }
 
 // OperationDocExtractor returns OpenAPI operation metadata extracted from
@@ -104,6 +109,8 @@ type _DocstringCache struct {
 
 type _DocParseContext struct {
 	_SchemaBuilder *_ASTSchemaBuilder
+	// _Fragments memoizes registered fragment text for the docstrings parsed with this context.
+	_Fragments map[string]string
 }
 
 type _ASTSchemaArg struct {
@@ -440,6 +447,10 @@ func _ParseOpenAPIDocCommentWithContext(text, methodName string, ctx *_DocParseC
 		return nil, false
 	}
 
+	if ctx != nil && ctx._SchemaBuilder != nil && ctx._SchemaBuilder._Errors != nil {
+		doc._Errors = _AppendUniqueErrors(doc._Errors, *ctx._SchemaBuilder._Errors...)
+	}
+
 	return doc, true
 }
 
@@ -510,10 +521,45 @@ func _ApplyDirective(doc *OperationDoc, ctx *_DocParseContext, name, payload str
 		return _ApplyCallback(doc, payload)
 	case "extension":
 		return _ApplyExtension(&doc.Operation.Extensions, payload)
+	case "fragment":
+		return _ApplyFragment(doc, ctx, payload)
 	default:
 		return false
 	}
 
+	return true
+}
+
+// _ApplyFragment appends the text registered under the fragment name in payload to the operation description, at the
+// position of the directive and exactly as registered, so Markdown blank lines and indentation keep their meaning.
+// ctx, when present, memoizes the text so references within its docstrings share one call. An unregistered name is
+// recorded on doc as a problem; the directive still counts as recognized so the problem is reported instead of
+// silently dropping the doc.
+func _ApplyFragment(doc *OperationDoc, ctx *_DocParseContext, payload string) (applied bool) {
+	name := strings.TrimSpace(payload)
+	var text string
+	ok := false
+	if ctx != nil {
+		text, ok = ctx._Fragments[name]
+	}
+
+	if !ok {
+		text, ok = _FragmentText(name)
+		if ok && ctx != nil {
+			if ctx._Fragments == nil {
+				ctx._Fragments = map[string]string{}
+			}
+
+			ctx._Fragments[name] = text
+		}
+	}
+
+	if !ok {
+		doc._Errors = _AppendUniqueErrors(doc._Errors, fmt.Errorf("goai: unknown docstring fragment %q", name))
+		return true
+	}
+
+	_AppendDescription(&doc.Operation.Description, text)
 	return true
 }
 
@@ -665,6 +711,7 @@ func _ApplyEndpointScopedOperation(doc *OperationDoc, ctx *_DocParseContext, end
 		return false
 	}
 
+	doc._Errors = _AppendUniqueErrors(doc._Errors, scoped._Errors...)
 	endpointDoc := _EndpointOperationDoc(doc, endpoint)
 	if endpointDoc == nil {
 		return false
@@ -1624,6 +1671,10 @@ func _ApplySchemaOptions(schema *Schema, opts map[string]string) {
 
 	if raw := opts["enum"]; raw != "" {
 		prepareSchemaRefForSiblings(schema)
+		if schema._RegisteredEnum {
+			schema.Enum, schema._RegisteredEnum = nil, false
+		}
+
 		for _, item := range strings.Split(raw, ",") {
 			schema.Enum = append(schema.Enum, _ParseValue(strings.TrimSpace(item)))
 		}
@@ -1678,6 +1729,11 @@ type _ASTSchemaBuilder struct {
 	_ComponentPkgs         map[string]string
 	_ComponentOwners       map[string]string
 	_Visiting              map[string]bool
+	// _Errors collects build problems, such as a registered enum without values, shared by the root builder and the
+	// builders of the packages it imports.
+	_Errors *[]error
+	// _EnumValues memoizes registered enum values for one docstring extraction, shared like _Errors.
+	_EnumValues map[string][]any
 }
 
 func _NewASTSchemaBuilder(files []*ast.File, pkgPath string) *_ASTSchemaBuilder {
@@ -1711,6 +1767,8 @@ func _NewASTSchemaBuilderWithPrimaryFileAndCache(files []*ast.File, pkgPath stri
 		map[string]bool{},
 		map[string]*_ASTSchemaBuilder{},
 		importNames,
+		&[]error{},
+		map[string][]any{},
 	)
 }
 
@@ -1728,6 +1786,8 @@ func _NewASTSchemaBuilderWithState(
 	visiting map[string]bool,
 	importBuilders map[string]*_ASTSchemaBuilder,
 	importNames *sync.Map,
+	buildErrors *[]error,
+	enumValues map[string][]any,
 ) *_ASTSchemaBuilder {
 	if importNames == nil {
 		importNames = &sync.Map{}
@@ -1751,6 +1811,8 @@ func _NewASTSchemaBuilderWithState(
 		_ComponentPkgs:   componentPkgs,
 		_ComponentOwners: componentOwners,
 		_Visiting:        visiting,
+		_Errors:          buildErrors,
+		_EnumValues:      enumValues,
 	}
 
 	if pkgPath != "" {
@@ -2158,7 +2220,12 @@ func (b *_ASTSchemaBuilder) _SchemaFromTypeSpecWithArgs(typeName string, typeSpe
 
 func (b *_ASTSchemaBuilder) _SchemaFromTypeSpecWithEnv(typeName string, typeSpec *ast.TypeSpec, env map[string]_ASTSchemaArg) *Schema {
 	if _, ok := typeSpec.Type.(*ast.StructType); !ok {
-		return b._SchemaFromExpr(typeSpec.Type, env, b._TypeSpecImports[typeSpec])
+		schema := b._SchemaFromExpr(typeSpec.Type, env, b._TypeSpecImports[typeSpec])
+		if err := _ApplyRegisteredEnum(schema, b._PkgPath, typeSpec.Name.Name, b._EnumValues); err != nil && b._Errors != nil {
+			*b._Errors = _AppendUniqueErrors(*b._Errors, err)
+		}
+
+		return schema
 	}
 
 	if b._JSONValueTypes[typeSpec.Name.Name] {
@@ -2534,6 +2601,8 @@ func (b *_ASTSchemaBuilder) _ImportedBuilderForAlias(alias string, imports map[s
 		b._Visiting,
 		b._ImportBuilders,
 		b._ImportNames,
+		b._Errors,
+		b._EnumValues,
 	)
 	b._ImportBuilders[importPath] = imported
 	imported._Imports[alias] = importPath

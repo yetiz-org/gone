@@ -1,6 +1,7 @@
 package goai
 
 import (
+	"maps"
 	"reflect"
 	"slices"
 )
@@ -11,6 +12,9 @@ import (
 type _PreparedSet struct {
 	Operations  []_PreparedOperation
 	SchemaNames map[reflect.Type]string
+	// EnumValues holds the registered enum values resolved while preparing, keyed like RegisterEnum, so assemblers
+	// reuse one snapshot per build instead of calling the sources again.
+	EnumValues map[string][]any
 }
 
 // _PreparedOperation is one walker candidate with provider, docstring,
@@ -127,7 +131,7 @@ func _PrepareOperationCandidates(candidates []OperationCandidate, profile *Profi
 	}
 
 	prepared.Operations = operations
-	prepared.SchemaNames = _ResolveSchemaNames(matching)
+	prepared.SchemaNames, prepared.EnumValues = _ResolveSchemaNames(matching)
 
 	return prepared
 }
@@ -177,7 +181,9 @@ func _ResolvedOperationTags(spec Spec, operationDocOp *Operation, c OperationCan
 	return tags
 }
 
-func _ResolveSchemaNames(operations []_PreparedOperation) (names map[reflect.Type]string) {
+// _ResolveSchemaNames builds every reflected type of operations once, returning the component names it settled and
+// the registered enum values it resolved, so assembly reuses both without calling providers or enum sources again.
+func _ResolveSchemaNames(operations []_PreparedOperation) (names map[reflect.Type]string, enumValues map[string][]any) {
 	builder := newSchemaBuilder(NewComponents())
 	for _, op := range operations {
 		if op.ReqType != nil {
@@ -197,11 +203,12 @@ func _ResolveSchemaNames(operations []_PreparedOperation) (names map[reflect.Typ
 		}
 	}
 
-	return builder.resolvedSchemaNames
+	return builder.resolvedSchemaNames, builder.enumValues
 }
 
 func _ClonePreparedSet(set _PreparedSet) (cloned _PreparedSet) {
 	cloned.SchemaNames = _CloneTypeNameMap(set.SchemaNames)
+	cloned.EnumValues = maps.Clone(set.EnumValues)
 	if len(set.Operations) == 0 {
 		return cloned
 	}
@@ -342,6 +349,7 @@ func _CloneOperationDoc(doc *OperationDoc) (cloned *OperationDoc) {
 	}
 
 	copyDoc := *doc
+	copyDoc._Errors = slices.Clone(doc._Errors)
 	copyDoc.Endpoints = append([]OperationEndpoint(nil), doc.Endpoints...)
 	copyDoc.Operation = _CloneOperationDeep(doc.Operation)
 	copyDoc.Schemas = cloneSchemaMap(doc.Schemas)

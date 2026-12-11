@@ -27,6 +27,15 @@
 //   - ProfileScope       — declares which output profiles this node belongs
 //     to (e.g. mgmt-only).
 //
+// # Values known only at startup
+//
+// RegisterEnum supplies the allowed values of a named scalar type to every
+// schema built for it, and RegisterFragment supplies description text that
+// docstrings insert with `@goai.fragment <name>`. Register both during
+// package initialization; Document.Err reports a used enum without values or
+// an unknown fragment, and emission fails instead of producing an incomplete
+// spec.
+//
 // # Quick start
 //
 // From a project's bootstrap:
@@ -67,4 +76,4 @@ package goai
 // Version reports the goai package version. It is bumped manually on
 // every release of github.com/yetiz-org/gone that contains visible goai
 // changes.
-const Version = "0.2.0"
+const Version = "0.3.0"
