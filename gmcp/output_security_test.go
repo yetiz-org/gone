@@ -325,10 +325,10 @@ func TestServerLegacyBatchAdmissionLimits(t *testing.T) {
 	server := _BindServer(options, _ItemsRoute(items))
 	call := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"items_get","arguments":{"org":"o1","item":"i1"}}}`
 	notification := `{"jsonrpc":"2.0","method":"notifications/initialized"}`
-	accepted := _ServeBody(t, server, []byte("["+notification+","+call+"]"), map[string]string{"MCP-Protocol-Version": "2025-03-26"})
+	accepted := _ServeBody(t, server, []byte("["+notification+","+call+"]"), http.Header{"MCP-Protocol-Version": {"2025-03-26"}})
 	assert.Equal(t, http.StatusOK, accepted.Code)
 	assert.EqualValues(t, 1, items._GetCalls.Load(), "one opt-in call runs within the finite batch cap")
-	rejected := _ServeBody(t, server, []byte("["+notification+","+notification+","+call+"]"), map[string]string{"MCP-Protocol-Version": "2025-03-26"})
+	rejected := _ServeBody(t, server, []byte("["+notification+","+notification+","+call+"]"), http.Header{"MCP-Protocol-Version": {"2025-03-26"}})
 	assert.Equal(t, http.StatusBadRequest, rejected.Code)
 	assert.EqualValues(t, 1, items._GetCalls.Load(), "notifications count toward admission before any additional call runs")
 	largeID := `{"jsonrpc":"2.0","id":"` + strings.Repeat("<", 200) + `","method":"tools/list"}`

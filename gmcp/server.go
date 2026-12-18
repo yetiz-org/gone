@@ -73,8 +73,8 @@ type Options struct {
 
 // Caller is the authenticated MCP HTTP request whose credentials forwarded tools reuse.
 type Caller struct {
-	// Request is the outer request; its Authorization and X-Forwarded-For headers, Host, and remote address are
-	// forwarded.
+	// Request is the outer request; its Authorization header, every X-Forwarded-For line in order, Host, and remote
+	// address are forwarded.
 	Request *ghttp.Request
 	// HandlerContext is the outer handler context passed to ghttp.DispatchHandler.Dispatch.
 	HandlerContext channel.HandlerContext

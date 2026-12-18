@@ -30,13 +30,14 @@ import (
 )
 
 type _Echo struct {
-	Function string `json:"function"`
-	Org      string `json:"org,omitempty"`
-	ID       string `json:"id,omitempty"`
-	Query    string `json:"query,omitempty"`
-	Tool     string `json:"tool,omitempty"`
-	Language string `json:"language,omitempty"`
-	Body     string `json:"body,omitempty"`
+	Function     string   `json:"function"`
+	Org          string   `json:"org,omitempty"`
+	ID           string   `json:"id,omitempty"`
+	Query        string   `json:"query,omitempty"`
+	Tool         string   `json:"tool,omitempty"`
+	Language     string   `json:"language,omitempty"`
+	ForwardedFor []string `json:"forwarded_for,omitempty"`
+	Body         string   `json:"body,omitempty"`
 }
 
 type _ListInput struct {
@@ -86,7 +87,7 @@ func (t *_ItemsTask) _Echo(function string, req *ghttp.Request, params map[strin
 	tool, _ := params["tool"].(string)
 	return _Echo{
 		Function: function, Org: t.GetID("orgs", params), ID: t.GetID("items", params), Query: req.Url().RawQuery,
-		Tool: tool, Language: req.Header().Get("Accept-Language"),
+		Tool: tool, Language: req.Header().Get("Accept-Language"), ForwardedFor: req.Header().Values("X-Forwarded-For"),
 	}
 }
 
@@ -458,16 +459,20 @@ func _Serve(t *testing.T, server *Server, method string, params any) (recorder *
 	return _ServeBody(t, server, body, nil)
 }
 
-// _ServeBody serves one MCP HTTP request with body and the standard request headers; headers overrides or adds headers.
-func _ServeBody(t *testing.T, server *Server, body []byte, headers map[string]string) (recorder *httptest.ResponseRecorder) {
+// _ServeBody serves one MCP HTTP request with body and the standard request headers; each header in headers replaces
+// the standard one or is added, keeping every value in order.
+func _ServeBody(t *testing.T, server *Server, body []byte, headers http.Header) (recorder *httptest.ResponseRecorder) {
 	t.Helper()
 	request := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json, text/event-stream")
 	request.Header.Set("MCP-Protocol-Version", "2025-11-25")
 	request.Header.Set("Authorization", "Bearer token")
-	for name, value := range headers {
-		request.Header.Set(name, value)
+	for name, values := range headers {
+		request.Header.Del(name)
+		for _, value := range values {
+			request.Header.Add(name, value)
+		}
 	}
 
 	ch := &channel.DefaultChannel{}
@@ -692,6 +697,23 @@ func TestServerForwardsArrayBody(t *testing.T) {
 			"properties":{"key":{"type":"string","description":"Label key."},"value":{"type":"string"}}}}`,
 		_JSON(t, schema["properties"].(map[string]any)["labels"]), "an array body should keep its tags and annotate its element fields")
 	assert.JSONEq(t, `{"function":"Put","org":"o1","body":"[{\"key\":\"a\",\"value\":\"1\"},{\"key\":\"b\"}]"}`, string(result.StructuredContent), "the array should be the JSON body")
+}
+
+func TestServerForwardsEveryForwardedForLine(t *testing.T) {
+	t.Parallel()
+
+	server := _BindServer(Options{}, _ItemsRoute(&_ItemsTask{}))
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"items_get","arguments":{"org":"o1","item":"i1"}}}`)
+	recorder := _ServeBody(t, server, body, http.Header{"X-Forwarded-For": {"198.51.100.7", "203.0.113.9, 192.0.2.1"}})
+	require.Equal(t, http.StatusOK, recorder.Code, "MCP request should return a JSON-RPC envelope")
+	var envelope _Envelope
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &envelope), "response should be JSON")
+	require.Nil(t, envelope.Error, "tool call should not be a protocol error")
+	var result _CallResult
+	require.NoError(t, json.Unmarshal(envelope.Result, &result), "tool result should decode")
+
+	assert.JSONEq(t, `{"function":"Get","org":"o1","id":"i1","language":"zh-TW","forwarded_for":["198.51.100.7","203.0.113.9, 192.0.2.1"]}`,
+		string(result.StructuredContent), "the forwarded request should carry every X-Forwarded-For line of the caller in order")
 }
 
 func TestServerPollsOnlyGet(t *testing.T) {
@@ -1009,8 +1031,8 @@ func TestServerSanitizesMCPProtocolErrors(t *testing.T) {
 			"_meta":{"io.modelcontextprotocol/protocolVersion":%q,"io.modelcontextprotocol/clientInfo":{"name":"c","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}}`, version)
 	}
 
-	mismatch := _ServeBody(t, server, call("2026-07-28"), map[string]string{"MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "items_list"})
-	unsupported := _ServeBody(t, server, call("2099-01-01"), map[string]string{"MCP-Protocol-Version": "2099-01-01", "Mcp-Method": "tools/call", "Mcp-Name": "items_get"})
+	mismatch := _ServeBody(t, server, call("2026-07-28"), http.Header{"MCP-Protocol-Version": {"2026-07-28"}, "Mcp-Method": {"tools/call"}, "Mcp-Name": {"items_list"}})
+	unsupported := _ServeBody(t, server, call("2099-01-01"), http.Header{"MCP-Protocol-Version": {"2099-01-01"}, "Mcp-Method": {"tools/call"}, "Mcp-Name": {"items_get"}})
 	writer := &_ResponseWriter{}
 
 	assert.Equal(t, http.StatusBadRequest, mismatch.Code, "a header mismatch should be rejected")

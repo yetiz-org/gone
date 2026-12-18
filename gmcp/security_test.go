@@ -165,7 +165,7 @@ func TestServerRejectsBatchBeforeHandlers(t *testing.T) {
 		for _, body := range []string{"  [" + call + "]", "[" + call + "," + call + "]", "[" + notification + "]"} {
 			items := &_ItemsTask{}
 			server := _BindServer(Options{}, _ItemsRoute(items))
-			response := _ServeBody(t, server, []byte(body), map[string]string{"MCP-Protocol-Version": version})
+			response := _ServeBody(t, server, []byte(body), http.Header{"MCP-Protocol-Version": {version}})
 			assert.Equal(t, http.StatusBadRequest, response.Code, "batch must be rejected for version %q", version)
 			assert.Zero(t, items._GetCalls.Load(), "batch admission must precede handler work")
 		}

@@ -265,8 +265,8 @@ func (r *_Route) _Forward(ctx context.Context, binding Binding, output any) (rtE
 			request.Header.Set(httpheadername.ContentType, contentType)
 		}
 
-		if forwardedFor := outer.Header().Get(httpheadername.XForwardedFor); forwardedFor != "" {
-			request.Header.Set(httpheadername.XForwardedFor, forwardedFor)
+		for _, forwardedFor := range outer.Header().Values(httpheadername.XForwardedFor) {
+			request.Header.Add(httpheadername.XForwardedFor, forwardedFor)
 		}
 
 		if caller.Language != "" {
