@@ -1,6 +1,8 @@
 package goai
 
 import (
+	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -8,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1165,6 +1168,94 @@ func (o *Optional[T]) UnmarshalJSON(data []byte) error {
 	assert.Empty(t, schema.Ref)
 }
 
+func TestASTSchemaBuilderTypesEmbeddedJSONValueWrapperAsValue(t *testing.T) {
+	builder := _ASTSchemaBuilderFromSource(t, "example.test/p", "package p\n"+
+		"import \"github.com/yetiz-org/gone/goai/internal/testfixtures/embedfixture\"\n"+
+		"type W struct { Set bool; Value string `json:\"value\"` }\n"+
+		"func (w *W) UnmarshalJSON(data []byte) (rtErr error) { return nil }\n"+
+		"type Local struct { W }\n"+
+		"type LocalPointer struct { *W }\n"+
+		"type Imported struct { embedfixture.Wrapper }\n"+
+		"type ImportedPointer struct { *embedfixture.Wrapper }\n"+
+		"type LocalWithField struct { W; Z string `json:\"z\"` }\n"+
+		"type LocalPointerWithField struct { *W; Z string `json:\"z\"` }\n"+
+		"type ImportedWithField struct { embedfixture.Wrapper; Z string `json:\"z\"` }\n"+
+		"type ImportedPointerWithField struct { *embedfixture.Wrapper; Z string `json:\"z\"` }\n")
+
+	names := []string{"Local", "LocalPointer", "Imported", "ImportedPointer", "LocalWithField", "LocalPointerWithField", "ImportedWithField", "ImportedPointerWithField"}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			ref, ok := builder._SchemaForTypeName(name)
+			require.True(t, ok)
+			schema := builder._Components[strings.TrimPrefix(ref.Ref, "#/components/schemas/")]
+			require.NotNil(t, schema)
+			if !strings.HasSuffix(name, "WithField") {
+				assert.Equal(t, "string", schema.Type)
+				assert.True(t, schema.Nullable)
+				assert.Empty(t, schema.Properties)
+				assert.Empty(t, schema.Required)
+
+				return
+			}
+
+			require.Len(t, schema.Properties, 1)
+			assert.Equal(t, "string", schema.Properties["z"].Type)
+			assert.Equal(t, []string{"z"}, schema.Required)
+		})
+	}
+
+	// The wrapper is typed in place, so it leaves no component of its own behind.
+	var components []string
+	for name := range builder._Components {
+		components = append(components, name[strings.LastIndex(name, ".")+1:])
+	}
+
+	assert.ElementsMatch(t, names, components)
+}
+
+func TestASTSchemaBuilderRegistersNoComponentForDroppedEmbeddedValue(t *testing.T) {
+	source := "package p\n" +
+		"type Inner struct { A string `json:\"a\"` }\n" +
+		"type WS struct { Set bool; Value Inner `json:\"value\"` }\n" +
+		"func (w *WS) UnmarshalJSON(data []byte) (rtErr error) { return nil }\n" +
+		"type D1 struct { WS; Z string `json:\"z\"` }\n" +
+		"type D2 struct { *WS; Z string `json:\"z\"` }\n" +
+		"type D3 struct { WS }\n"
+
+	for _, tc := range []struct {
+		_Name       string
+		_Components []string
+	}{
+		{_Name: "D1", _Components: []string{"D1"}},
+		{_Name: "D2", _Components: []string{"D2"}},
+		{_Name: "D3", _Components: []string{"D3", "Inner"}},
+	} {
+		t.Run(tc._Name, func(t *testing.T) {
+			builder := _ASTSchemaBuilderFromSource(t, "example.test/p", source)
+			ref, ok := builder._SchemaForTypeName(tc._Name)
+			require.True(t, ok)
+			schema := builder._Components[strings.TrimPrefix(ref.Ref, "#/components/schemas/")]
+			require.NotNil(t, schema)
+			if tc._Name == "D3" {
+				assert.True(t, schema.Nullable)
+				require.Len(t, schema.AllOf, 1)
+				assert.Equal(t, "#/components/schemas/p.Inner", schema.AllOf[0].Ref)
+			} else {
+				require.Len(t, schema.Properties, 1)
+				assert.Contains(t, schema.Properties, "z")
+				assert.Equal(t, []string{"z"}, schema.Required)
+			}
+
+			var components []string
+			for name := range builder._Components {
+				components = append(components, name[strings.LastIndex(name, ".")+1:])
+			}
+
+			assert.ElementsMatch(t, tc._Components, components)
+		})
+	}
+}
+
 func TestASTSchemaBuilderDoesNotRequireJSONValueWrapperFields(t *testing.T) {
 	builder := _ASTSchemaBuilderFromSource(t, "example.test/p", `package p
 
@@ -1561,6 +1652,36 @@ func TestParseOpenAPIDocCommentKeepsJSONValuesWithSpacesIntact(t *testing.T) {
 	assert.Equal(t, "bad request payload", mt.Schema.Description)
 	assert.Equal(t, "bad request", mt.Schema.Properties["message"].Example)
 	assert.Equal(t, map[string]any{"message": "bad request"}, mt.Example)
+}
+
+func TestParseOpenAPIDocCommentUnquotesJSONStringDefaultAndEnum(t *testing.T) {
+	doc, ok := _ParseOpenAPIDocComment(`
+@goai.param query s string optional "Sort." default="+email"
+@goai.param query u string optional "Sort." default="-updated_at"
+@goai.param query q string optional "Quoted." enum="a","b"
+@goai.param query n integer optional "Count." default=20
+@goai.param query f boolean optional "Flag." default=false
+@goai.param query e string optional "Word." enum=true
+@goai.param query v string optional "Version." enum=3.8,4.3
+`, "Get")
+	require.True(t, ok)
+	params := map[string]*Parameter{}
+	for _, param := range doc.Operation.Parameters {
+		params[param.Name] = param
+	}
+
+	for _, name := range []string{"s", "u", "q", "n", "f", "e", "v"} {
+		require.Contains(t, params, name)
+		require.NotNil(t, params[name].Schema, name)
+	}
+
+	assert.Equal(t, "+email", params["s"].Schema.Default)
+	assert.Equal(t, "-updated_at", params["u"].Schema.Default)
+	assert.Equal(t, []any{"a", "b"}, params["q"].Schema.Enum)
+	assert.Equal(t, int64(20), params["n"].Schema.Default)
+	assert.Equal(t, false, params["f"].Schema.Default)
+	assert.Equal(t, []any{"true"}, params["e"].Schema.Enum)
+	assert.Equal(t, []any{"3.8", "4.3"}, params["v"].Schema.Enum)
 }
 
 func TestParseOpenAPIDocCommentKeepsRequestExampleBeforeRequestBody(t *testing.T) {
@@ -2216,14 +2337,14 @@ func TestBuildCanonicalPathDoesNotMergeEquivalentEndpointOverrides(t *testing.T)
 func TestBuildCanonicalPathCanInsertAndRemovePathParams(t *testing.T) {
 	handler := &_DocstringTestHandler{}
 	docText := `
-@goai.endpoint GET /api/v1/organizations/{organizations_id}/albums/{albums_id}/assets
-@goai.summary List album assets
-@goai.param path albums_id string required "Album ID."
+@goai.endpoint GET /api/v1/organizations/{organizations_id}/invoices/{invoices_id}/assets
+@goai.summary List invoice assets
+@goai.param path invoices_id string required "Invoice ID."
 `
 
 	doc := Build([]OperationCandidate{
 		{
-			Path:          "/api/v1/organizations/{organizations_id}/albums/assets/{assets_id}",
+			Path:          "/api/v1/organizations/{organizations_id}/invoices/assets/{assets_id}",
 			Method:        "GET",
 			Handler:       handler,
 			HandlerMethod: "Get",
@@ -2238,12 +2359,12 @@ func TestBuildCanonicalPathCanInsertAndRemovePathParams(t *testing.T) {
 		},
 	})
 
-	require.Contains(t, doc.Paths, "/api/v1/organizations/{organizations_id}/albums/{albums_id}/assets")
-	op := doc.Paths["/api/v1/organizations/{organizations_id}/albums/{albums_id}/assets"].Get
+	require.Contains(t, doc.Paths, "/api/v1/organizations/{organizations_id}/invoices/{invoices_id}/assets")
+	op := doc.Paths["/api/v1/organizations/{organizations_id}/invoices/{invoices_id}/assets"].Get
 	require.NotNil(t, op)
-	assert.Equal(t, "List album assets", op.Summary)
+	assert.Equal(t, "List invoice assets", op.Summary)
 	assert.NotNil(t, _FindOperationParameter(op.Parameters, "path", "organizations_id"))
-	assert.Equal(t, "Album ID.", _FindParameter(t, op.Parameters, "path", "albums_id").Description)
+	assert.Equal(t, "Invoice ID.", _FindParameter(t, op.Parameters, "path", "invoices_id").Description)
 	assert.Nil(t, _FindOperationParameter(op.Parameters, "path", "assets_id"))
 }
 
@@ -2399,27 +2520,27 @@ func TestBuildRemovesDefaultPostCreatedResponseWithRegisteredResponseTypeWhenDoc
 func TestBuildOperationAppliesEndpointIndexedDocstringDirectives(t *testing.T) {
 	handler := &_DocstringTestHandler{}
 	docText := `
-@goai.endpoint GET /api/v1/organizations/{organizations_id}/albums/songs/{songs_id}
-@goai.endpoint GET /api/v1/organizations/{organizations_id}/songs/{songs_id}
-@goai.summary Get song
-@goai.description Returns a song.
-@goai.summary[0] Get album song
-@goai.description[0] Returns a song through the album-scoped route.
-@goai.param[0] query include_album_context boolean optional "Include album context."
-@goai.summary[1] Get organization song
-@goai.description[1] Returns a song through the organization-scoped route.
+@goai.endpoint GET /api/v1/organizations/{organizations_id}/invoices/items/{items_id}
+@goai.endpoint GET /api/v1/organizations/{organizations_id}/items/{items_id}
+@goai.summary Get item
+@goai.description Returns an item.
+@goai.summary[0] Get invoice item
+@goai.description[0] Returns an item through the invoice-scoped route.
+@goai.param[0] query include_invoice_context boolean optional "Include invoice context."
+@goai.summary[1] Get organization item
+@goai.description[1] Returns an item through the organization-scoped route.
 @goai.param[1] query include_usage boolean optional "Include usage context."
 `
 
 	doc := Build([]OperationCandidate{
 		{
-			Path:          "/api/v1/organizations/{organizations_id}/albums/songs/{songs_id}",
+			Path:          "/api/v1/organizations/{organizations_id}/invoices/items/{items_id}",
 			Method:        "GET",
 			Handler:       handler,
 			HandlerMethod: "Get",
 		},
 		{
-			Path:          "/api/v1/organizations/{organizations_id}/songs/{songs_id}",
+			Path:          "/api/v1/organizations/{organizations_id}/items/{items_id}",
 			Method:        "GET",
 			Handler:       handler,
 			HandlerMethod: "Get",
@@ -2430,19 +2551,19 @@ func TestBuildOperationAppliesEndpointIndexedDocstringDirectives(t *testing.T) {
 		},
 	})
 
-	albumOp := doc.Paths["/api/v1/organizations/{organizations_id}/albums/songs/{songs_id}"].Get
-	require.NotNil(t, albumOp)
-	assert.Equal(t, "Get album song", albumOp.Summary)
-	assert.Equal(t, "Returns a song.\n\nReturns a song through the album-scoped route.", albumOp.Description)
-	assert.Equal(t, "Include album context.", _FindParameter(t, albumOp.Parameters, "query", "include_album_context").Description)
-	assert.Nil(t, _FindOperationParameter(albumOp.Parameters, "query", "include_usage"))
+	invoiceOp := doc.Paths["/api/v1/organizations/{organizations_id}/invoices/items/{items_id}"].Get
+	require.NotNil(t, invoiceOp)
+	assert.Equal(t, "Get invoice item", invoiceOp.Summary)
+	assert.Equal(t, "Returns an item.\n\nReturns an item through the invoice-scoped route.", invoiceOp.Description)
+	assert.Equal(t, "Include invoice context.", _FindParameter(t, invoiceOp.Parameters, "query", "include_invoice_context").Description)
+	assert.Nil(t, _FindOperationParameter(invoiceOp.Parameters, "query", "include_usage"))
 
-	orgOp := doc.Paths["/api/v1/organizations/{organizations_id}/songs/{songs_id}"].Get
+	orgOp := doc.Paths["/api/v1/organizations/{organizations_id}/items/{items_id}"].Get
 	require.NotNil(t, orgOp)
-	assert.Equal(t, "Get organization song", orgOp.Summary)
-	assert.Equal(t, "Returns a song.\n\nReturns a song through the organization-scoped route.", orgOp.Description)
+	assert.Equal(t, "Get organization item", orgOp.Summary)
+	assert.Equal(t, "Returns an item.\n\nReturns an item through the organization-scoped route.", orgOp.Description)
 	assert.Equal(t, "Include usage context.", _FindParameter(t, orgOp.Parameters, "query", "include_usage").Description)
-	assert.Nil(t, _FindOperationParameter(orgOp.Parameters, "query", "include_album_context"))
+	assert.Nil(t, _FindOperationParameter(orgOp.Parameters, "query", "include_invoice_context"))
 }
 
 func TestBuildProfileIgnoresEndpointScopedTagsWhenDocstringEndpointDoesNotMatch(t *testing.T) {
@@ -3370,4 +3491,237 @@ func _ASTSchemaBuilderFromSource(t *testing.T, pkgPath string, source string) *_
 		nil,
 		primary,
 	)
+}
+
+func TestASTSchemaBuilderTypesByteAndRuneLikeReflection(t *testing.T) {
+	builder := _ASTSchemaBuilderFromSource(t, "example.test/p", "package p\ntype Flags struct { B byte `json:\"b\"`; R rune `json:\"r\"` }\n")
+	ref, ok := builder._SchemaForTypeName("Flags")
+	require.True(t, ok)
+	flags := builder._Components[strings.TrimPrefix(ref.Ref, "#/components/schemas/")]
+	require.NotNil(t, flags)
+
+	type Flags struct {
+		B byte `json:"b"`
+		R rune `json:"r"`
+	}
+
+	components := NewComponents()
+	reflected := components.Schemas[strings.TrimPrefix(newSchemaBuilder(components).build(reflect.TypeFor[Flags]()).Ref, "#/components/schemas/")]
+	require.NotNil(t, reflected)
+	for _, name := range []string{"b", "r"} {
+		require.Contains(t, flags.Properties, name)
+		assert.Equal(t, reflected.Properties[name], flags.Properties[name], name)
+	}
+}
+
+func TestASTSchemaBuilderNamesGenericComponentsPerTypeArgument(t *testing.T) {
+	builder := _ASTSchemaBuilderFromSource(t, "example.test/p", "package p\ntype Page[T any] struct { Items []T `json:\"items\"` }\n")
+	args := []string{"map[string]int", "map[string]string", "[]int", "map[string][]int", "func()", "interface{}"}
+	var lines []string
+	for i, arg := range args {
+		lines = append(lines, fmt.Sprintf("@goai.response %d OK schemaType=Page[%s]", 200+i, arg))
+	}
+
+	doc, ok := _ParseOpenAPIDocCommentWithContext(strings.Join(lines, "\n"), "Get", &_DocParseContext{_SchemaBuilder: builder})
+	require.True(t, ok)
+	refs := map[string]string{}
+	for i, arg := range args {
+		resp := doc.Operation.Responses[strconv.Itoa(200+i)]
+		require.NotNil(t, resp, arg)
+		ref := resp.Content["application/json"].Schema.Ref
+		require.NotEmpty(t, ref, arg)
+		assert.NotContains(t, refs, ref, "%s shares a component with %s", arg, refs[ref])
+		refs[ref] = arg
+	}
+
+	page := doc.Schemas[strings.TrimPrefix(doc.Operation.Responses["200"].Content["application/json"].Schema.Ref, "#/components/schemas/")]
+	require.NotNil(t, page)
+	assert.Equal(t, "integer", page.Properties["items"].Items.AdditionalProperties.(*Schema).Type)
+}
+
+func TestParseOpenAPIDocCommentKeepsQuotedDescriptionsContainingOptionSyntax(t *testing.T) {
+	doc, ok := _ParseOpenAPIDocComment(`
+@goai.param query q string required "Use filter=active to narrow results." example=x
+@goai.response 200 "Use ?limit=10 to page." type=string
+@goai.response 400 "required" type=string
+`, "Get")
+	require.True(t, ok)
+	require.Len(t, doc.Operation.Parameters, 1)
+	assert.Equal(t, "Use filter=active to narrow results.", doc.Operation.Parameters[0].Description)
+	assert.Equal(t, "x", doc.Operation.Parameters[0].Example)
+	assert.Equal(t, "Use ?limit=10 to page.", doc.Operation.Responses["200"].Description)
+	assert.Equal(t, "string", doc.Operation.Responses["200"].Content["application/json"].Schema.Type)
+	assert.Equal(t, "required", doc.Operation.Responses["400"].Description)
+}
+
+func TestParseOpenAPIDocCommentIgnoredDirectivesLeaveNoPartialObjects(t *testing.T) {
+	doc, ok := _ParseOpenAPIDocComment(`
+@goai.summary Keep the document parsed.
+@goai.example param query q name
+@goai.example request application/json name
+@goai.example response 200 application/json name
+@goai.requestBody.description
+@goai.externalDocs.description
+`, "Get")
+	require.True(t, ok)
+	assert.Empty(t, doc.Operation.Parameters)
+	assert.Nil(t, doc.Operation.RequestBody)
+	assert.Empty(t, doc.Operation.Responses)
+	assert.Nil(t, doc.Operation.ExternalDocs)
+}
+
+func TestParseOpenAPIDocCommentQuotedOptionValueKeepsSpaces(t *testing.T) {
+	doc, ok := _ParseOpenAPIDocComment(`@goai.endpoint GET /x
+@goai.param query q string required "Filter, as a=b pairs." example="hello world" default="123"
+@goai.param query n integer optional "Count." default="7"
+@goai.response 200 "OK." mediaType=application/json type=object example={"a":"x= y","b":1}`, "Get")
+	require.True(t, ok)
+
+	q := _FindParameter(t, doc.Operation.Parameters, "query", "q")
+	assert.Equal(t, "Filter, as a=b pairs.", q.Description)
+	assert.Equal(t, "hello world", q.Example)
+	assert.Equal(t, "123", q.Schema.Default)
+	assert.Equal(t, "7", _FindParameter(t, doc.Operation.Parameters, "query", "n").Schema.Default, "a quoted default stays a string")
+	assert.Equal(t, map[string]any{"a": "x= y", "b": float64(1)}, doc.Operation.Responses["200"].Content["application/json"].Example)
+}
+
+func TestParseOpenAPIDocCommentAcceptsDirectivesWithoutDescription(t *testing.T) {
+	doc, ok := _ParseOpenAPIDocComment(`@goai.endpoint POST /x
+@goai.param query q string required
+@goai.param query empty string optional ""
+@goai.requestBody required application/json object
+@goai.header 200 X-Trace string`, "Post")
+	require.True(t, ok)
+
+	q := _FindParameter(t, doc.Operation.Parameters, "query", "q")
+	assert.True(t, q.Required)
+	assert.Empty(t, q.Description)
+	assert.False(t, _FindParameter(t, doc.Operation.Parameters, "query", "empty").Required)
+	require.NotNil(t, doc.Operation.RequestBody)
+	assert.True(t, doc.Operation.RequestBody.Required)
+	assert.Contains(t, doc.Operation.RequestBody.Content, "application/json")
+	require.Contains(t, doc.Operation.Responses, "200")
+	assert.Contains(t, doc.Operation.Responses["200"].Headers, "X-Trace")
+	assert.Empty(t, doc._Warnings)
+}
+
+func TestParseOpenAPIDocCommentDecodesQuotedPlainTextOptions(t *testing.T) {
+	doc, ok := _ParseOpenAPIDocComment(`@goai.endpoint GET /x
+@goai.example response 200 application/json named "Positional" "v" description="two words" summary="say \"hi\"" externalValue="https://example.com/x?a=b" x-meta={"a":"b c"} x-code="12"
+@goai.param query q string required "Query." style="form" example="42"
+@goai.response 201 "Created." mediaType="text/plain" type=string`, "Get")
+	require.True(t, ok)
+
+	named := doc.Operation.Responses["200"].Content["application/json"].Examples["named"]
+	require.NotNil(t, named)
+	assert.Equal(t, "two words", named.Description)
+	assert.Equal(t, `say "hi"`, named.Summary)
+	assert.Equal(t, "https://example.com/x?a=b", named.ExternalValue)
+	assert.Equal(t, map[string]any{"a": "b c"}, named.Extensions["x-meta"])
+	assert.Equal(t, "12", named.Extensions["x-code"], "a quoted number stays a string")
+	q := _FindParameter(t, doc.Operation.Parameters, "query", "q")
+	assert.Equal(t, "form", q.Style)
+	assert.Equal(t, "42", q.Example, "typed values keep their quoted-string meaning")
+	assert.Contains(t, doc.Operation.Responses["201"].Content, "text/plain")
+}
+
+func TestParseOpenAPIDocCommentRejectsEmptyAndMalformedDirectivesWithWarnings(t *testing.T) {
+	const prefix = "@goai.endpoint GET /x\n@goai.summary Keep\n@goai.operationId keep\n@goai.tag Kept\n"
+	for _, tc := range []struct {
+		_Name string
+		_Line string
+	}{
+		{_Name: "empty summary", _Line: "@goai.summary"},
+		{_Name: "empty operationId", _Line: "@goai.operationId   "},
+		{_Name: "empty tag", _Line: "@goai.tag"},
+		{_Name: "empty description", _Line: "@goai.description"},
+		{_Name: "example with an unclosed summary quote and no value", _Line: `@goai.example response 200 application/json named "Unclosed summary 1`},
+		{_Name: "unclosed param option quote", _Line: `@goai.param query q string optional example="not closed`},
+		{_Name: "missing requirement token", _Line: "@goai.param query q string"},
+		{_Name: "short link", _Line: "@goai.link 200"},
+		{_Name: "unknown directive", _Line: "@goai.paramm query q string required"},
+		{_Name: "param description in the requirement slot", _Line: `@goai.param query q string "Filter" example=1`},
+		{_Name: "param option in the requirement slot", _Line: "@goai.param query q string example=1"},
+		{_Name: "param unknown requirement token", _Line: `@goai.param query q string maybe "Filter"`},
+		{_Name: "requestBody description in the type slot", _Line: `@goai.requestBody required application/json "Some body." example={"a":1}`},
+		{_Name: "requestBody option in the type slot", _Line: "@goai.requestBody required application/json schemaType=Foo"},
+		{_Name: "requestBody unknown requirement token", _Line: "@goai.requestBody maybe application/json object"},
+		{_Name: "header description in the type slot", _Line: `@goai.header 200 X-Trace "Request trace." required`},
+		{_Name: "header option in the type slot", _Line: "@goai.header 200 X-Trace example=1"},
+	} {
+		t.Run(tc._Name, func(t *testing.T) {
+			doc, ok := _ParseOpenAPIDocComment(prefix+tc._Line, "Get")
+			require.True(t, ok)
+
+			require.Len(t, doc._Warnings, 1)
+			assert.Equal(t, "Keep", doc.Operation.Summary)
+			assert.Equal(t, "keep", doc.Operation.OperationID)
+			assert.Equal(t, []string{"Kept"}, doc.Operation.Tags)
+			assert.Empty(t, doc.Operation.Parameters)
+			assert.Nil(t, doc.Operation.RequestBody)
+			assert.Empty(t, doc.Operation.Responses)
+			assert.Empty(t, doc.Operation.Extensions)
+			assert.Empty(t, doc.Operation.Description)
+			assert.NoError(t, errors.Join(doc._Errors...))
+		})
+	}
+}
+
+// A field that opens with an apostrophe, as in English prose, is not an unclosed quote, so the directive still applies.
+func TestParseOpenAPIDocCommentLeadingApostropheIsNotAnUnclosedQuote(t *testing.T) {
+	doc, ok := _ParseOpenAPIDocComment("@goai.endpoint GET /x\n@goai.response 200 Returns '90s records", "Get")
+	require.True(t, ok)
+
+	assert.Empty(t, doc._Warnings)
+	assert.Contains(t, doc.Operation.Responses, "200")
+}
+
+// An empty fragment name stays a fatal unknown-fragment problem, as before warnings existed, instead of a warning.
+func TestParseOpenAPIDocCommentEmptyFragmentStaysAnError(t *testing.T) {
+	doc, ok := _ParseOpenAPIDocComment("@goai.endpoint GET /x\n@goai.fragment", "Get")
+	require.True(t, ok)
+
+	assert.Empty(t, doc._Warnings)
+	assert.ErrorContains(t, errors.Join(doc._Errors...), "unknown docstring fragment")
+}
+
+func TestParseOpenAPIDocCommentKeepsWarningsWhenNothingParses(t *testing.T) {
+	doc, ok := _ParseOpenAPIDocComment("@goai.link 200\n@goai.summary", "Get")
+	assert.False(t, ok, "a doc with no valid directive yields no operation")
+	require.NotNil(t, doc)
+	assert.Len(t, doc._Warnings, 2)
+	assert.Empty(t, doc.Endpoints)
+
+	doc, ok = _ParseOpenAPIDocComment("Get returns plain prose without directives.", "Get")
+	assert.False(t, ok)
+	assert.Nil(t, doc)
+}
+
+func TestParseOpenAPIDocCommentAcceptsEveryRequirementSynonym(t *testing.T) {
+	doc, ok := _ParseOpenAPIDocComment(`@goai.endpoint POST /x
+@goai.param query a string required
+@goai.param query b string optional "B."
+@goai.param query c string TRUE example=1
+@goai.param query d string false
+@goai.param query e string Yes
+@goai.param query f string no "F." example=2
+@goai.requestBody optional application/json object "Body."
+@goai.header 200 X-Trace string "Trace." required`, "Post")
+	require.True(t, ok)
+
+	assert.Empty(t, doc._Warnings)
+	required := map[string]bool{}
+	for _, param := range doc.Operation.Parameters {
+		required[param.Name] = param.Required
+	}
+
+	assert.Equal(t, map[string]bool{"a": true, "b": false, "c": true, "d": false, "e": true, "f": false}, required)
+	require.NotNil(t, doc.Operation.RequestBody)
+	assert.False(t, doc.Operation.RequestBody.Required)
+	assert.Contains(t, doc.Operation.Responses["200"].Headers, "X-Trace")
+
+	onlyBad, ok := _ParseOpenAPIDocComment("@goai.param query q string example=1", "Post")
+	assert.False(t, ok)
+	require.NotNil(t, onlyBad)
+	assert.Len(t, onlyBad._Warnings, 1)
 }

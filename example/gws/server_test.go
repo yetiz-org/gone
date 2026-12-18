@@ -3,6 +3,7 @@ package example
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	http2 "net/http"
@@ -38,7 +39,8 @@ func TestServer_Start(t *testing.T) {
 	addr := reservation.Addr().(*net.TCPAddr)
 	require.NoError(t, reservation.Close())
 	serverBootstrap := channel.NewServerBootstrap()
-	serverBootstrap.ChannelType(&ghttp.ServerChannel{}).SetParams(websocket.ParamCheckOrigin, false)
+	serverBootstrap.ChannelType(&ghttp.ServerChannel{})
+	serverBootstrap.SetChildParams(websocket.ParamCheckOrigin, false)
 	counts := &ServerChildCountHandler{}
 	serverBootstrap.ChildHandler(channel.NewInitializer(func(ch channel.Channel) {
 		ch.Pipeline().AddLast("counts", counts).AddLast("dispatch", ghttp.NewDispatchHandler(NewRoute())).AddLast("upgrade", &websocket.UpgradeProcessor{})
@@ -101,13 +103,19 @@ func TestServer_Start(t *testing.T) {
 	require.NotNil(t, main)
 	clients := make([]channel.Channel, 51)
 	clients[0] = main
+
+	// The server may close a connection after its CloseFuture was checked; Disconnect then reports ErrChannelClosed.
+	disconnect := func(ch channel.Channel) {
+		disconnected := ch.Disconnect().AwaitTimeout(5 * time.Second)
+		assert.True(t, disconnected.IsSuccess() || errors.Is(disconnected.Error(), channel.ErrChannelClosed), "disconnect: %v", disconnected.Error())
+	}
 	defer func() {
 		for _, ch := range clients {
 			if ch == nil {
 				continue
 			}
 			if !ch.CloseFuture().IsDone() {
-				assert.True(t, ch.Disconnect().AwaitTimeout(5*time.Second).IsSuccess())
+				disconnect(ch)
 			}
 			assert.True(t, ch.CloseFuture().AwaitTimeout(5*time.Second).IsSuccess())
 		}
@@ -135,7 +143,7 @@ func TestServer_Start(t *testing.T) {
 	require.True(t, main.Write(&websocket.CloseMessage{MessageType: websocket.CloseMessageType, Message: []byte("text"), CloseCode: websocket.CloseNormalClosure}).AwaitTimeout(5*time.Second).IsSuccess())
 	for _, ch := range clients {
 		if ch != nil && !ch.CloseFuture().IsDone() {
-			assert.True(t, ch.Disconnect().AwaitTimeout(5*time.Second).IsSuccess())
+			disconnect(ch)
 		}
 	}
 	for _, ch := range clients {

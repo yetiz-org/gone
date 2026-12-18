@@ -152,7 +152,7 @@ func (c *Channel) _PongHandler(message string) error {
 	return nil
 }
 
-func (c *Channel) _CloseHandler(code int, text string) error {
+func (c *Channel) _CloseHandler(code int, text string) (rtErr error) {
 	msg := &CloseMessage{
 		DefaultMessage: DefaultMessage{
 			MessageType: CloseMessageType,
@@ -163,6 +163,9 @@ func (c *Channel) _CloseHandler(code int, text string) error {
 
 	c.FireRead(msg)
 	c.FireReadCompleted()
+
+	// Answer with a close frame as gorilla's default handler, which this one replaces, does (RFC 6455 5.5.1).
+	_ = c.wsConn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, ""), time.Now().Add(time.Second))
 	return nil
 }
 

@@ -64,6 +64,9 @@ type Options struct {
 	MaxBatchCalls int
 	// MaxConcurrentCalls bounds executing tool calls across requests. Zero uses 32; overflow fails without queueing.
 	MaxConcurrentCalls int
+	// MaxConcurrentSubscriptions bounds open subscriptions/listen requests across requests; each holds its connection
+	// until the client cancels it. Zero uses 1024; overflow fails without queueing.
+	MaxConcurrentSubscriptions int
 	// Gateway, when set, lists only its public tools plus the "tools" discovery and "query" call tools.
 	Gateway *Gateway
 }
@@ -96,6 +99,7 @@ type Server struct {
 	_Bound       atomic.Bool
 	_Tools       atomic.Pointer[[]BoundTool]
 	_InFlight    chan struct{}
+	_Listening   chan struct{}
 }
 
 func (s *Server) _AdmitMessages(body []byte) (admitted bool) {
@@ -177,12 +181,16 @@ func New(implementation *mcp.Implementation, options Options) (server *Server) {
 		options.MaxRequestBodyBytes = mcp.DefaultMaxRequestBodyBytes
 	}
 
-	if options.MaxBatchCalls < 0 || options.MaxConcurrentCalls < 0 {
+	if options.MaxBatchCalls < 0 || options.MaxConcurrentCalls < 0 || options.MaxConcurrentSubscriptions < 0 {
 		panic("gmcp: call limits must be non-negative")
 	}
 
 	if options.MaxConcurrentCalls == 0 {
 		options.MaxConcurrentCalls = 32
+	}
+
+	if options.MaxConcurrentSubscriptions == 0 {
+		options.MaxConcurrentSubscriptions = 1024
 	}
 
 	dataURL := &jsonschema.Schema{Type: "string", Pattern: _DataURLPattern, Description: _InputDataURLDescription}
@@ -193,6 +201,7 @@ func New(implementation *mcp.Implementation, options Options) (server *Server) {
 		_IDPattern:   regexp.MustCompile("^(?:" + options.IDPattern + ")$"),
 		_IDInvariant: regexp.MustCompile(DefaultIDPattern),
 		_InFlight:    make(chan struct{}, options.MaxConcurrentCalls),
+		_Listening:   make(chan struct{}, options.MaxConcurrentSubscriptions),
 		_TypeSchemas: map[reflect.Type]*jsonschema.Schema{
 			reflect.TypeFor[ID]():      idSchema,
 			reflect.TypeFor[Date]():    {Type: "string", Description: "Date in YYYY-MM-DD form.", Pattern: `^\d{4}-\d{2}-\d{2}$`},
@@ -200,7 +209,7 @@ func New(implementation *mcp.Implementation, options Options) (server *Server) {
 			reflect.TypeFor[File](): {
 				Type: "object", Description: "File to upload.", Required: []string{"filename", "data"},
 				Properties: map[string]*jsonschema.Schema{
-					"filename": {Type: "string", MinLength: new(1), Description: "File name without a directory, such as cover.png."},
+					"filename": {Type: "string", MinLength: new(1), Description: "File name without a directory, such as receipt.png."},
 					"data":     dataURL,
 				},
 				AdditionalProperties: &jsonschema.Schema{Not: &jsonschema.Schema{}},

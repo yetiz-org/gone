@@ -586,7 +586,7 @@ func (h *DispatchHandler) invokeMethod(ctx channel.HandlerContext, task HttpHand
 		}
 
 		kklogger.WarnJ("ghttp:DispatchHandler.matchMethod#match_method!no_match", fmt.Sprintf("no match method %s", request.Method()))
-		return nil
+		return NotImplemented
 	}(); invokeErr != nil {
 		return invokeErr
 	}

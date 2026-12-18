@@ -7,6 +7,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/yetiz-org/gone/channel"
 	"github.com/yetiz-org/gone/ghttp"
+	firstmodels "github.com/yetiz-org/gone/goai/internal/testfixtures/collision/first/models"
+	secondmodels "github.com/yetiz-org/gone/goai/internal/testfixtures/collision/second/models"
 )
 
 // _WalkerItemHandler is a collection-style handler used by walker tests:
@@ -23,6 +25,12 @@ func (h *_WalkerItemHandler) Index(ctx channel.HandlerContext, req *ghttp.Reques
 
 func (h *_WalkerItemHandler) Get(ctx channel.HandlerContext, req *ghttp.Request, resp *ghttp.Response, params map[string]any) ghttp.ErrorResponse {
 	return nil
+}
+
+// _WalkerRegisteredOnlyHandler overrides no HTTP method, so every
+// registered method falls through to the registered-but-unimplemented path.
+type _WalkerRegisteredOnlyHandler struct {
+	ghttp.DefaultHTTPHandlerTask
 }
 
 type _WalkerHeadHandler struct {
@@ -106,4 +114,93 @@ func TestWalkEmitsHeadHandlerMethod(t *testing.T) {
 	assert.Equal(t, "/probe", candidates[0].Path)
 	assert.Equal(t, "HEAD", candidates[0].Method)
 	assert.Equal(t, "Head", candidates[0].HandlerMethod)
+}
+
+func TestWalkRegisteredOnlyMethodsEmitDeterministicSpec(t *testing.T) {
+	prev := ghttp.SetSkipHandlerRegister(true)
+	defer ghttp.SetSkipHandlerRegister(prev)
+	defer Reset()
+
+	var first []byte
+	for i := range 40 {
+		Reset()
+		handler := &_WalkerRegisteredOnlyHandler{}
+		Register(handler, "POST", (*firstmodels.User)(nil), nil)
+		Register(handler, "PUT", (*secondmodels.User)(nil), nil)
+		route := ghttp.NewSimpleRoute()
+		route.SetEndpoint("/things", handler)
+
+		doc := Build(Walk(route), nil, BuildOptions{})
+		things := doc.Paths["/things"]
+		require.NotNil(t, things)
+		require.NotNil(t, things.Post)
+		require.NotNil(t, things.Put)
+
+		// POST is emitted before PUT, so its User claims the short component name and PUT's colliding User the full one.
+		assert.Equal(t, "#/components/schemas/models.User", things.Post.RequestBody.Content["application/json"].Schema.Ref, "build %d", i)
+		assert.Equal(t, "#/components/schemas/github.com.yetiz-org.gone.goai.internal.testfixtures.collision.second.models.User", things.Put.RequestBody.Content["application/json"].Schema.Ref, "build %d", i)
+
+		out, err := EmitYAML(doc)
+		require.NoError(t, err)
+		if i == 0 {
+			first = out
+			continue
+		}
+
+		require.Equal(t, string(first), string(out), "build %d emitted a different spec", i)
+	}
+}
+
+// _WalkerStubBase mirrors a project base handler that declares every verb as a not-allowed stub.
+type _WalkerStubBase struct {
+	ghttp.DefaultHTTPHandlerTask
+}
+
+func (h *_WalkerStubBase) Get(ctx channel.HandlerContext, req *ghttp.Request, resp *ghttp.Response, params map[string]any) (rtErr ghttp.ErrorResponse) {
+	return ghttp.NotImplemented
+}
+
+func (h *_WalkerStubBase) Post(ctx channel.HandlerContext, req *ghttp.Request, resp *ghttp.Response, params map[string]any) (rtErr ghttp.ErrorResponse) {
+	return ghttp.NotImplemented
+}
+
+type _WalkerStubLeaf struct {
+	_WalkerStubBase
+}
+
+func (h *_WalkerStubLeaf) Index(ctx channel.HandlerContext, req *ghttp.Request, resp *ghttp.Response, params map[string]any) (rtErr ghttp.ErrorResponse) {
+	return nil
+}
+
+func TestWalkSkipsMethodsInheritedFromProjectBaseUnlessRegistered(t *testing.T) {
+	prev := ghttp.SetSkipHandlerRegister(true)
+	defer ghttp.SetSkipHandlerRegister(prev)
+	defer Reset()
+
+	Reset()
+	route := ghttp.NewSimpleRoute()
+	route.SetEndpoint("/things", &_WalkerStubLeaf{})
+	candidates := Walk(route)
+	require.Len(t, candidates, 1)
+	assert.Equal(t, "Index", candidates[0].HandlerMethod)
+
+	handler := &_WalkerStubLeaf{}
+	Register(handler, "POST", nil, nil)
+	route = ghttp.NewSimpleRoute()
+	route.SetEndpoint("/things", handler)
+	methods := map[string]string{}
+	for _, c := range Walk(route) {
+		methods[c.Method] = c.Path
+	}
+
+	assert.Equal(t, map[string]string{"POST": "/things"}, methods, "registration narrows emission to the registered, inherited method")
+
+	Reset()
+	handler = &_WalkerStubLeaf{}
+	Register(handler, "GET", nil, nil)
+	route = ghttp.NewSimpleRoute()
+	route.SetEndpoint("/things", handler)
+	candidates = Walk(route)
+	require.Len(t, candidates, 1)
+	assert.Equal(t, "Index", candidates[0].HandlerMethod, "a declared Index already covers GET, so the inherited Get stays hidden")
 }

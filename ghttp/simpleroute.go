@@ -445,6 +445,10 @@ func (r *SimpleRoute) RouteNode(path string) (node RouteNode, parameters map[str
 						paramKey := current.(*_SimpleNode).paramKey
 						params[paramKey] = part
 						continue
+					} else if wildcardNode, hasWildcard := current.Resources()["*"]; hasWildcard && current != r.root {
+						// The endpoint takes one id segment, so a deeper path belongs to its wildcard.
+						params["*"] = strings.Join(parts[idx:], "/")
+						return wildcardNode, params, false
 					} else {
 						return nil, nil, false
 					}

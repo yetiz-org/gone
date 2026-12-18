@@ -252,9 +252,9 @@ func (t *_LabelsTask) MCPPut() (tool Tool) {
 }
 
 type _UploadInput struct {
-	Org   ID    `json:"org" gmcp:"path=orgs"`
-	Cover File  `json:"cover" gmcp:"file=file;description=Cover image."`
-	Proof *File `json:"proof,omitempty" gmcp:"file=proof"`
+	Org        ID    `json:"org" gmcp:"path=orgs"`
+	Attachment File  `json:"attachment" gmcp:"file=file;description=Attachment file."`
+	Proof      *File `json:"proof,omitempty" gmcp:"file=proof"`
 }
 
 type _UploadPart struct {
@@ -1033,9 +1033,9 @@ func TestServerForwardsFiles(t *testing.T) {
 	server := _BindServer(Options{MaxBodyBytes: 1024}, _UploadRoute(upload))
 	tools, _ := _Tools(t, server)
 	png, text := []byte("\x89PNG\x00\xff"), []byte("hello")
-	cover := map[string]any{"filename": "封面 1.png", "data": _DataURL("image/png", png)}
+	attachment := map[string]any{"filename": "résumé 1.png", "data": _DataURL("image/png", png)}
 	file := func(filename string, data string) (arguments map[string]any) {
-		return map[string]any{"org": "o1", "cover": map[string]any{"filename": filename, "data": data}}
+		return map[string]any{"org": "o1", "attachment": map[string]any{"filename": filename, "data": data}}
 	}
 
 	invalid := `{"error":{"category":"invalid_argument"}}`
@@ -1044,11 +1044,11 @@ func TestServerForwardsFiles(t *testing.T) {
 		arguments map[string]any
 		want      string
 	}{
-		{"one file part", map[string]any{"org": "o1", "cover": cover},
-			fmt.Sprintf(`{"org":"o1","form":"multipart/form-data","parts":[{"field":"file","filename":"封面 1.png","content_type":"image/png","digest":%q}]}`, _Digest(png))},
-		{"optional part with media type parameters", map[string]any{"org": "o1", "cover": cover, "proof": map[string]any{"filename": "proof.txt", "data": _DataURL("text/plain;charset=utf-8", text)}},
+		{"one file part", map[string]any{"org": "o1", "attachment": attachment},
+			fmt.Sprintf(`{"org":"o1","form":"multipart/form-data","parts":[{"field":"file","filename":"résumé 1.png","content_type":"image/png","digest":%q}]}`, _Digest(png))},
+		{"optional part with media type parameters", map[string]any{"org": "o1", "attachment": attachment, "proof": map[string]any{"filename": "proof.txt", "data": _DataURL("text/plain;charset=utf-8", text)}},
 			fmt.Sprintf(`{"org":"o1","form":"multipart/form-data","parts":[
-				{"field":"file","filename":"封面 1.png","content_type":"image/png","digest":%q},
+				{"field":"file","filename":"résumé 1.png","content_type":"image/png","digest":%q},
 				{"field":"proof","filename":"proof.txt","content_type":"text/plain;charset=utf-8","digest":%q}]}`, _Digest(png), _Digest(text))},
 		{"empty filename", file("", _DataURL("image/png", png)), invalid},
 		{"filename with a slash", file("a/b.png", _DataURL("image/png", png)), invalid},
@@ -1082,14 +1082,14 @@ func TestServerForwardsFiles(t *testing.T) {
 	fileSchema := func(description string) (schema string) {
 		return fmt.Sprintf(`{"type":"object","description":%q,"additionalProperties":false,"required":["filename","data"],
 			"properties":{
-				"filename":{"type":"string","minLength":1,"description":"File name without a directory, such as cover.png."},
+				"filename":{"type":"string","minLength":1,"description":"File name without a directory, such as receipt.png."},
 				"data":{"type":"string","pattern":"^data:[^,]+;base64,","description":"Base64 data URL with a media type, such as data:image/png;base64,iVBORw0KGgo=."}
 			}}`, description)
 	}
 
 	properties := tools["upload"].InputSchema.(map[string]any)["properties"].(map[string]any)
-	assert.Equal(t, []any{"org", "cover"}, tools["upload"].InputSchema.(map[string]any)["required"], "a pointer file should be optional")
-	assert.JSONEq(t, fileSchema("Cover image."), _JSON(t, properties["cover"]), "a file field should use the fixed File schema with its tag description")
+	assert.Equal(t, []any{"org", "attachment"}, tools["upload"].InputSchema.(map[string]any)["required"], "a pointer file should be optional")
+	assert.JSONEq(t, fileSchema("Attachment file."), _JSON(t, properties["attachment"]), "a file field should use the fixed File schema with its tag description")
 	assert.JSONEq(t, fileSchema("File to upload."), _JSON(t, properties["proof"]), "an optional file should use the fixed File schema without null")
 }
 
@@ -1102,7 +1102,7 @@ func TestServerMaxRequestBodyBytes(t *testing.T) {
 	standard := _BindServer(Options{}, _UploadRoute(&_UploadTask{}))
 	call := func(size int64) (params map[string]any) {
 		data := _DataURL("application/octet-stream", bytes.Repeat([]byte{0xff}, int(size)))
-		return map[string]any{"name": "upload", "arguments": map[string]any{"org": "o1", "cover": map[string]any{"filename": "a.bin", "data": data}}}
+		return map[string]any{"name": "upload", "arguments": map[string]any{"org": "o1", "attachment": map[string]any{"filename": "a.bin", "data": data}}}
 	}
 
 	// Base64 makes the request 4/3 of the file size.
@@ -1226,4 +1226,57 @@ func TestServerAdjustsOutputs(t *testing.T) {
 	assert.PanicsWithValue(t, "gmcp: WithOutputAdjuster needs an adjuster", func() {
 		WithOutputAdjuster[_GetInput, _Link](nil)
 	}, "a nil adjuster should be rejected at declaration")
+}
+
+type _FixedTask struct {
+	_ItemsTask
+	_Tool Tool
+}
+
+func (t *_FixedTask) MCPGet() (tool Tool) {
+	return t._Tool
+}
+
+type _FixedValueInput struct {
+	Org ID `json:"org" gmcp:"path=orgs"`
+}
+
+func (in _FixedValueInput) AdjustBinding(binding Binding) (adjusted Binding) {
+	binding.ID = "value-" + string(in.Org)
+	return binding
+}
+
+type _FixedPointerInput struct {
+	Org ID `json:"org" gmcp:"path=orgs"`
+}
+
+func (in *_FixedPointerInput) AdjustBinding(binding Binding) (adjusted Binding) {
+	binding.ID = "pointer-" + string(in.Org)
+	return binding
+}
+
+func TestServerAdjustsBindings(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		_Name string
+		_Tool Tool
+		_Want string
+	}{
+		{"a value receiver adjusts the binding", NewTool[_FixedValueInput, _Echo](&mcp.Tool{Name: "items_fixed", Description: "Read the fixed item."}), "value-o1"},
+		{"a pointer receiver adjusts the binding", NewTool[_FixedPointerInput, _Echo](&mcp.Tool{Name: "items_fixed", Description: "Read the fixed item."}), "pointer-o1"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt._Name, func(t *testing.T) {
+			t.Parallel()
+			server := _BindServer(Options{}, ghttp.NewSimpleRoute().SetEndpoint("/orgs", &_OrgsTask{}).SetEndpoint("/orgs/items", &_FixedTask{_Tool: tt._Tool}))
+			result := _Call(t, server, "items_fixed", map[string]any{"org": "o1"})
+			require.False(t, result.IsError, "the adjusted call should succeed: %s", _Payload(t, result))
+			var echo _Echo
+			require.NoError(t, json.Unmarshal(result.StructuredContent, &echo), "the output should decode")
+			assert.Equal(t, "Get", echo.Function, "the call should reach Get")
+			assert.Equal(t, tt._Want, echo.ID, "the adjusted endpoint ID should be forwarded")
+		})
+	}
 }

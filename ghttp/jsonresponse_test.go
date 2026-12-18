@@ -22,7 +22,7 @@ func newTestResponse() *Response {
 // TestResponse_JsonResponse_DefaultNoHTMLEscape verifies the package default keeps
 // &, <, > literal, emits no trailing newline, and stays valid JSON.
 func TestResponse_JsonResponse_DefaultNoHTMLEscape(t *testing.T) {
-	url := "https://x/a.wav?Expires=1&Signature=a<b>&Key-Pair-Id=K"
+	url := "https://x/a.bin?Expires=1&Signature=a<b>&Key-Pair-Id=K"
 	resp := newTestResponse()
 	resp.JsonResponse(jsonResponseSample{URL: url})
 	body := string(resp.Body().Bytes())
@@ -40,7 +40,7 @@ func TestResponse_JsonResponse_DefaultNoHTMLEscape(t *testing.T) {
 // TestResponse_JsonResponse_PerResponseOverride verifies SetJsonEncoderConfig overrides
 // the package default for one response, without mutating the global default.
 func TestResponse_JsonResponse_PerResponseOverride(t *testing.T) {
-	url := "https://x/a.wav?Expires=1&Signature=a<b>&Key-Pair-Id=K"
+	url := "https://x/a.bin?Expires=1&Signature=a<b>&Key-Pair-Id=K"
 	resp := newTestResponse()
 	resp.SetJsonEncoderConfig(func(enc *json.Encoder) { enc.SetEscapeHTML(true) })
 	resp.JsonResponse(jsonResponseSample{URL: url})

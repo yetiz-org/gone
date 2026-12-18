@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -172,5 +173,80 @@ func TestServerLiveSubscriptionLimit(t *testing.T) {
 	case <-returned:
 	case <-time.After(3 * time.Second):
 		t.Fatal("oversized event did not terminate the subscription handler")
+	}
+}
+
+func TestServerLiveSubscriptionBudget(t *testing.T) {
+	endpoint, client, returned := _StartLiveMCP(t, Options{MaxConcurrentSubscriptions: 1})
+	awaitReturn := func(reason string) {
+		t.Helper()
+		select {
+		case <-returned:
+		case <-time.After(3 * time.Second):
+			t.Fatal(reason)
+		}
+	}
+
+	listen := func(ctx context.Context, notifications string) (response *http.Response) {
+		t.Helper()
+		response, err := client.Do(_ListenRequest(t, ctx, endpoint, notifications))
+		require.NoError(t, err)
+		return response
+	}
+
+	// The first round also starts the goroutines that outlive it, such as the server accept loop and the logger worker,
+	// so only the second round is compared with the count between rounds.
+	baseline := 0
+	for round := range 2 {
+		completed := listen(t.Context(), `{}`)
+		_, err := io.ReadAll(completed.Body)
+		require.NoError(t, err)
+		require.NoError(t, completed.Body.Close())
+		awaitReturn("a listen without subscriptions should return")
+
+		ctx, cancel := context.WithCancel(t.Context())
+		admitted := listen(ctx, `{"toolsListChanged":true}`)
+		require.Equal(t, http.StatusOK, admitted.StatusCode, "the listen should be admitted after the earlier listens ended")
+		ack, _ := _ReadLiveEvent(t, bufio.NewReader(admitted.Body))
+		require.Equal(t, "notifications/subscriptions/acknowledged", ack["method"], "the admitted listen should be acknowledged")
+
+		rejected := listen(t.Context(), `{"toolsListChanged":true}`)
+		failure, _ := _ReadLiveEvent(t, bufio.NewReader(rejected.Body))
+		require.NoError(t, rejected.Body.Close())
+		require.Equal(t, float64(1), failure["id"], "a listen over the budget should be answered at once")
+		require.Contains(t, failure, "error", "a listen over the budget should fail instead of subscribing")
+		awaitReturn("a rejected listen should return at once")
+
+		call, err := http.NewRequestWithContext(t.Context(), http.MethodPost, endpoint, strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"empty","arguments":{}}}`))
+		require.NoError(t, err)
+		call.Header.Set("Content-Type", "application/json")
+		call.Header.Set("Accept", "application/json, text/event-stream")
+		call.Header.Set("MCP-Protocol-Version", "2025-11-25")
+		called, err := client.Do(call)
+		require.NoError(t, err)
+		data, err := io.ReadAll(called.Body)
+		require.NoError(t, err)
+		require.NoError(t, called.Body.Close())
+		require.Equal(t, http.StatusOK, called.StatusCode, "a tool call should not use the listen budget: %s", data)
+		require.NotContains(t, string(data), `"isError":true`, "a tool call should not use the listen budget")
+		awaitReturn("the tool call should return")
+
+		cancel()
+		require.NoError(t, admitted.Body.Close())
+		awaitReturn("client cancellation should release the listen")
+		client.Transport.(*http.Transport).CloseIdleConnections()
+		if round == 0 {
+			time.Sleep(200 * time.Millisecond)
+			baseline = runtime.NumGoroutine()
+			continue
+		}
+
+		// require.Eventually checks on a goroutine of its own, which the count would include.
+		deadline := time.Now().Add(5 * time.Second)
+		for runtime.NumGoroutine() > baseline && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		require.LessOrEqual(t, runtime.NumGoroutine(), baseline, "a round of listens should leave no goroutine behind")
 	}
 }

@@ -20,6 +20,7 @@ type Client struct {
 	ch            channel.Channel
 	mu            sync.RWMutex
 	close         atomic.Bool
+	_Retry        atomic.Bool // set when AutoReconnect asks to redial after a dial failed
 }
 
 func NewClient(handler channel.Handler) *Client {
@@ -43,7 +44,17 @@ func (c *Client) Start(remoteAddr net.Addr) channel.Channel {
 
 func (c *Client) start() (ch channel.Channel) {
 	previous := c.Channel()
-	ch = c.bootstrap.Connect(nil, c.remoteAddr).Sync().Channel()
+
+	// A failed dial fires Unregistered, whose handler asks AutoReconnect and marks the retry before the connect future
+	// fails; redialing here keeps one goroutine. A connect that fails before dialing fires nothing and is not retried.
+	for {
+		c._Retry.Store(false)
+		ch = c.bootstrap.Connect(nil, c.remoteAddr).Sync().Channel()
+		if ch != nil || c.close.Load() || !c._Retry.Load() {
+			break
+		}
+	}
+
 	if ch == nil {
 		c.mu.Lock()
 		if c.ch == previous {
@@ -86,10 +97,12 @@ func failedFuture(err error) channel.Future {
 
 type connectionHandler struct {
 	channel.DefaultHandler
-	client *Client
+	client  *Client
+	_Active atomic.Bool // a channel that connected reconnects itself when it closes; a failed dial leaves it to start
 }
 
 func (h *connectionHandler) Active(ctx channel.HandlerContext) {
+	h._Active.Store(true)
 	go func(ch channel.Channel) {
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
@@ -108,10 +121,15 @@ func (h *connectionHandler) Active(ctx channel.HandlerContext) {
 
 func (h *connectionHandler) Unregistered(ctx channel.HandlerContext) {
 	if !h.client.close.Load() && h.client.AutoReconnect != nil {
-		if h.client.AutoReconnect() {
-			h.client.start()
-		} else {
+		switch {
+		case !h.client.AutoReconnect():
 			h.client.close.Store(true)
+		case h.client.close.Load():
+			// AutoReconnect disconnected the client, so neither branch below may connect again.
+		case h._Active.Load():
+			h.client.start()
+		default:
+			h.client._Retry.Store(true)
 		}
 	}
 

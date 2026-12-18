@@ -3,22 +3,27 @@ package goai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/build"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	importpath "path"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -53,12 +58,24 @@ type OperationDoc struct {
 	// _Errors collects problems found while parsing the doc comment, such as an unknown fragment or a registered
 	// enum without values; Build copies them into the Document of every operation that uses this doc.
 	_Errors []error
+
+	// _Warnings records unknown or malformed directives that parsing skipped, by kind and reason only. Unlike _Errors
+	// they never block emission, because a newly reported typo must not break an existing build; Build reports them,
+	// located by handler method, through Document.Warnings.
+	_Warnings []error
+
+	// _SchemaIdentities maps every component name the method's docstring parser created, endpoint-scoped ones
+	// included, to its package and canonical type identity, so Build can tell apart same-named schemas that docs of
+	// different methods built from different types.
+	_SchemaIdentities map[string]string
 }
 
 // OperationDocExtractor returns OpenAPI operation metadata extracted from
 // a handler method's source-code doc comment. The default implementation
 // only reads namespaced `@goai.*` directives, keeping surrounding Go
-// comments private to source readers.
+// comments private to source readers. Use the doc only when ok is true; the
+// built-in extractor may return a non-nil doc with ok false that carries
+// only the warnings of a doc comment whose every directive was skipped.
 type OperationDocExtractor func(handler any, methodName string) (*OperationDoc, bool)
 
 // DefaultOperationDocExtractor returns the built-in extractor that locates
@@ -118,7 +135,7 @@ type _ASTSchemaArg struct {
 	_Imports map[string]string
 }
 
-func (c *_DocstringCache) _ExtractOperationDoc(handler any, methodName string) (*OperationDoc, bool) {
+func (c *_DocstringCache) _ExtractOperationDoc(handler any, methodName string) (doc *OperationDoc, ok bool) {
 	if handler == nil || methodName == "" {
 		return nil, false
 	}
@@ -185,9 +202,9 @@ func (c *_DocstringCache) _ExtractOperationDoc(handler any, methodName string) (
 		}
 	}
 
-	doc, ok := _ParseOpenAPIDocCommentWithContext(combinedDoc, methodName, ctx)
+	doc, ok = _ParseOpenAPIDocCommentWithContext(combinedDoc, methodName, ctx)
 	if !ok {
-		return nil, false
+		return doc, false
 	}
 
 	doc.Endpoint = OperationEndpoint{}
@@ -427,34 +444,56 @@ func _ParseOpenAPIDocComment(text, methodName string) (*OperationDoc, bool) {
 	return _ParseOpenAPIDocCommentWithContext(text, methodName, nil)
 }
 
-func _ParseOpenAPIDocCommentWithContext(text, methodName string, ctx *_DocParseContext) (*OperationDoc, bool) {
+func _ParseOpenAPIDocCommentWithContext(text, methodName string, ctx *_DocParseContext) (doc *OperationDoc, ok bool) {
 	_ = methodName
-	doc := &OperationDoc{}
+	doc = &OperationDoc{}
 	seen := false
+	warned := map[string]bool{}
 
 	for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
-		name, payload, ok := _Directive(line)
-		if !ok {
+		name, payload, isDirective := _Directive(line)
+		if !isDirective {
+			if strings.HasPrefix(strings.TrimSpace(line), _GoAIPrefix) {
+				doc._Warnings = _AppendUniqueErrorsSeen(doc._Warnings, warned, errors.New("ignored unknown @goai directive (unknown_directive)"))
+			}
+
 			continue
 		}
 
-		if _ApplyDirective(doc, ctx, name, payload) {
-			seen = true
+		if warning := _ApplyCheckedDirective(doc, ctx, name, payload); warning != nil {
+			doc._Warnings = _AppendUniqueErrorsSeen(doc._Warnings, warned, warning)
+
+			continue
 		}
+
+		seen = true
 	}
 
+	// A doc without one valid directive yields no operation, but its warnings still travel on the returned doc so
+	// callers that read past ok can report them.
 	if !seen {
-		return nil, false
+		if len(doc._Warnings) == 0 {
+			return nil, false
+		}
+
+		return &OperationDoc{_Warnings: doc._Warnings}, false
 	}
 
 	if ctx != nil && ctx._SchemaBuilder != nil && ctx._SchemaBuilder._Errors != nil {
 		doc._Errors = _AppendUniqueErrors(doc._Errors, *ctx._SchemaBuilder._Errors...)
 	}
 
+	if ctx != nil && ctx._SchemaBuilder != nil {
+		doc._SchemaIdentities = maps.Clone(ctx._SchemaBuilder._ComponentOwners)
+	}
+
 	return doc, true
 }
 
-func _Directive(line string) (string, string, bool) {
+// _Directive splits a comment line that starts with the directive prefix into its name and payload. Blank space
+// between the prefix and the name is tolerated, so "@goai. response" names response; a prefix with no name names
+// nothing.
+func _Directive(line string) (name string, payload string, ok bool) {
 	line = strings.TrimSpace(line)
 	if !strings.HasPrefix(line, _GoAIPrefix) {
 		return "", "", false
@@ -465,7 +504,7 @@ func _Directive(line string) (string, string, bool) {
 		return "", "", false
 	}
 
-	name, payload := _TakeFirstField(line)
+	name, payload = _TakeFirstField(line)
 	if name == "" {
 		return "", "", false
 	}
@@ -473,30 +512,108 @@ func _Directive(line string) (string, string, bool) {
 	return name, payload, true
 }
 
-func _ApplyDirective(doc *OperationDoc, ctx *_DocParseContext, name, payload string) bool {
+// _ApplyCheckedDirective applies one directive and returns a warning instead when it is unknown, has an unclosed
+// quote or JSON value, or is empty or malformed. The warning names only a known directive kind and a fixed reason,
+// never the payload, which may hold example values.
+func _ApplyCheckedDirective(doc *OperationDoc, ctx *_DocParseContext, name, payload string) (warning error) {
+	base := name
+	if indexedName, _, ok := _IndexedDirectiveName(base); ok {
+		base = indexedName
+	}
+
+	base = strings.TrimPrefix(base, "endpoint.")
+	target, isDescription := strings.CutSuffix(base, ".description")
+	known := _DirectiveNames[base] || isDescription && _DescriptionTargets[target]
+	if _QuotedFieldDirectives[base] {
+		if _, _, open := _SplitDirectiveFieldsWithQuotes(payload); open {
+			return fmt.Errorf("ignored @goai.%s directive (unclosed_quote)", name)
+		}
+	}
+
+	if _ApplyDirective(doc, ctx, name, payload) {
+		return nil
+	}
+
+	switch {
+	case !known:
+		return errors.New("ignored unknown @goai directive (unknown_directive)")
+	case strings.TrimSpace(payload) == "":
+		return fmt.Errorf("ignored @goai.%s directive (empty_payload)", name)
+	default:
+		return fmt.Errorf("ignored @goai.%s directive (malformed)", name)
+	}
+}
+
+// _QuotedFieldDirectives are the directives whose parsers read quoted fields or JSON values, so an unclosed quote or
+// JSON value there garbles the directive. Free-text directives and every *.description line take quotes literally.
+var _QuotedFieldDirectives = map[string]bool{
+	"param": true, "requestBody": true, "response": true, "header": true, "link": true, "example": true,
+	"callback": true, "server": true, "externalDocs": true,
+}
+
+// _DirectiveNames are the directive kinds _ApplyDirective knows; endpoint-scoped and indexed forms reuse them.
+var _DirectiveNames = map[string]bool{
+	"endpoint": true, "summary": true, "description": true, "operationId": true, "tag": true, "deprecated": true,
+	"param": true, "requestBody": true, "response": true, "header": true, "link": true, "example": true,
+	"security": true, "server": true, "externalDocs": true, "callback": true, "extension": true, "fragment": true,
+}
+
+// _DescriptionTargets are the kinds that accept a "<kind>.description" directive.
+var _DescriptionTargets = map[string]bool{
+	"operation": true, "param": true, "requestBody": true, "response": true, "header": true, "link": true,
+	"example": true, "server": true, "externalDocs": true,
+}
+
+func _ApplyDirective(doc *OperationDoc, ctx *_DocParseContext, name, payload string) (applied bool) {
 	if indexedName, index, ok := _IndexedDirectiveName(name); ok {
 		return _ApplyEndpointIndexedDirective(doc, ctx, indexedName, index, payload)
 	}
 
 	if target, ok := strings.CutPrefix(name, "endpoint."); ok {
+		if !_ValidDirectiveSlots("endpoint", payload) {
+			return false
+		}
+
 		return _ApplyEndpointScopedDirective(doc, ctx, target, payload)
+	}
+
+	if !_ValidDirectiveSlots(name, payload) {
+		return false
 	}
 
 	if target, ok := strings.CutSuffix(name, ".description"); ok {
 		return _ApplyTargetDescription(doc, target, payload)
 	}
 
+	text := strings.TrimSpace(payload)
 	switch name {
 	case "endpoint":
 		return _ApplyEndpoint(doc, payload)
 	case "summary":
-		doc.Operation.Summary = strings.TrimSpace(payload)
+		if text == "" {
+			return false
+		}
+
+		doc.Operation.Summary = text
 	case "description":
-		_AppendDescription(&doc.Operation.Description, strings.TrimSpace(payload))
+		if text == "" {
+			return false
+		}
+
+		_AppendDescription(&doc.Operation.Description, text)
 	case "operationId":
-		doc.Operation.OperationID = strings.TrimSpace(payload)
+		if text == "" {
+			return false
+		}
+
+		doc.Operation.OperationID = text
 	case "tag":
-		doc.Operation.Tags = append(doc.Operation.Tags, _SplitTagPayload(payload)...)
+		tags := _SplitTagPayload(payload)
+		if len(tags) == 0 {
+			return false
+		}
+
+		doc.Operation.Tags = append(doc.Operation.Tags, tags...)
 	case "deprecated":
 		doc.Operation.Deprecated = true
 	case "param":
@@ -530,11 +647,15 @@ func _ApplyDirective(doc *OperationDoc, ctx *_DocParseContext, name, payload str
 	return true
 }
 
+// _ErrUnknownFragment reports a fragment reference whose name is not registered. It never carries the name, which may
+// hold a sensitive value; Build names the handler method instead.
+var _ErrUnknownFragment = errors.New("unknown docstring fragment")
+
 // _ApplyFragment appends the text registered under the fragment name in payload to the operation description, at the
 // position of the directive and exactly as registered, so Markdown blank lines and indentation keep their meaning.
 // ctx, when present, memoizes the text so references within its docstrings share one call. An unregistered name is
-// recorded on doc as a problem; the directive still counts as recognized so the problem is reported instead of
-// silently dropping the doc.
+// recorded on doc as _ErrUnknownFragment; the directive still counts as recognized so the problem is reported instead
+// of silently dropping the doc.
 func _ApplyFragment(doc *OperationDoc, ctx *_DocParseContext, payload string) (applied bool) {
 	name := strings.TrimSpace(payload)
 	var text string
@@ -555,7 +676,7 @@ func _ApplyFragment(doc *OperationDoc, ctx *_DocParseContext, payload string) (a
 	}
 
 	if !ok {
-		doc._Errors = _AppendUniqueErrors(doc._Errors, fmt.Errorf("goai: unknown docstring fragment %q", name))
+		doc._Errors = _AppendUniqueErrors(doc._Errors, _ErrUnknownFragment)
 		return true
 	}
 
@@ -581,11 +702,15 @@ func _IndexedDirectiveName(name string) (string, int, bool) {
 	return name[:open], index, true
 }
 
-func _ApplyTargetDescription(doc *OperationDoc, target string, payload string) bool {
+func _ApplyTargetDescription(doc *OperationDoc, target string, payload string) (applied bool) {
 	fields := _SplitDirectiveFields(payload)
 
 	switch target {
 	case "operation":
+		if len(fields) == 0 {
+			return false
+		}
+
 		_AppendDescription(&doc.Operation.Description, _DescriptionLine(fields, 0))
 	case "param":
 		if len(fields) < 3 {
@@ -595,6 +720,10 @@ func _ApplyTargetDescription(doc *OperationDoc, target string, payload string) b
 		param := _EnsureOperationParameter(&doc.Operation, fields[0], fields[1])
 		_AppendDescription(&param.Description, _DescriptionLine(fields, 2))
 	case "requestBody":
+		if len(fields) == 0 {
+			return false
+		}
+
 		if doc.Operation.RequestBody == nil {
 			doc.Operation.RequestBody = &RequestBody{}
 		}
@@ -633,6 +762,10 @@ func _ApplyTargetDescription(doc *OperationDoc, target string, payload string) b
 		server := _EnsureServer(&doc.Operation, fields[0])
 		_AppendDescription(&server.Description, _DescriptionLine(fields, 1))
 	case "externalDocs":
+		if len(fields) == 0 {
+			return false
+		}
+
 		if doc.Operation.ExternalDocs == nil {
 			doc.Operation.ExternalDocs = &ExternalDocumentation{}
 		}
@@ -696,7 +829,7 @@ func _ApplyEndpointIndexedDirective(doc *OperationDoc, ctx *_DocParseContext, na
 	return _ApplyEndpointScopedOperation(doc, ctx, endpoint, name, payload)
 }
 
-func _ApplyEndpointScopedOperation(doc *OperationDoc, ctx *_DocParseContext, endpoint OperationEndpoint, name string, payload string) bool {
+func _ApplyEndpointScopedOperation(doc *OperationDoc, ctx *_DocParseContext, endpoint OperationEndpoint, name string, payload string) (applied bool) {
 	var base OperationEndpointDoc
 	if endpointDoc := _FindEndpointOperationDoc(doc, endpoint); endpointDoc != nil {
 		base = *endpointDoc
@@ -795,13 +928,10 @@ func _OperationEndpointEqual(a OperationEndpoint, b OperationEndpoint) bool {
 	return strings.EqualFold(a.Method, b.Method) && a.Path == b.Path
 }
 
-func _ApplyParameter(doc *OperationDoc, ctx *_DocParseContext, payload string) bool {
-	fields := _SplitDirectiveFields(payload)
-	if len(fields) < 5 {
-		return false
-	}
+func _ApplyParameter(doc *OperationDoc, ctx *_DocParseContext, payload string) (applied bool) {
+	fields, quoted, _ := _SplitDirectiveFieldsWithQuotes(payload)
 
-	description, optionFields := _DescriptionAndOptions(fields, 4)
+	description, optionFields := _DescriptionAndOptions(fields, quoted, 4)
 	opts := _OptionMap(optionFields)
 	param := &Parameter{
 		In:          fields[0],
@@ -843,13 +973,10 @@ func _MergeParameterWithinDoc(dst *Parameter, src *Parameter) {
 	}
 }
 
-func _ApplyRequestBody(doc *OperationDoc, ctx *_DocParseContext, payload string) bool {
-	fields := _SplitDirectiveFields(payload)
-	if len(fields) < 4 {
-		return false
-	}
+func _ApplyRequestBody(doc *OperationDoc, ctx *_DocParseContext, payload string) (applied bool) {
+	fields, quoted, _ := _SplitDirectiveFieldsWithQuotes(payload)
 
-	description, optionFields := _DescriptionAndOptions(fields, 3)
+	description, optionFields := _DescriptionAndOptions(fields, quoted, 3)
 	opts := _OptionMap(optionFields)
 	mediaType := fields[1]
 	mt := &MediaType{Schema: _SchemaFromDoc(doc, ctx, fields[2], opts)}
@@ -884,13 +1011,13 @@ func _ApplyRequestBody(doc *OperationDoc, ctx *_DocParseContext, payload string)
 	return true
 }
 
-func _ApplyResponse(doc *OperationDoc, ctx *_DocParseContext, payload string) bool {
-	fields := _SplitDirectiveFields(payload)
+func _ApplyResponse(doc *OperationDoc, ctx *_DocParseContext, payload string) (applied bool) {
+	fields, quoted, _ := _SplitDirectiveFieldsWithQuotes(payload)
 	if len(fields) < 2 {
 		return false
 	}
 
-	description, optionFields := _DescriptionAndOptions(fields, 1)
+	description, optionFields := _DescriptionAndOptions(fields, quoted, 1)
 	opts := _OptionMap(optionFields)
 	resp := _EnsureResponse(&doc.Operation, fields[0])
 	_AppendDescriptionOnce(&resp.Description, description)
@@ -936,13 +1063,10 @@ func _ApplyResponse(doc *OperationDoc, ctx *_DocParseContext, payload string) bo
 	return true
 }
 
-func _ApplyHeader(doc *OperationDoc, ctx *_DocParseContext, payload string) bool {
-	fields := _SplitDirectiveFields(payload)
-	if len(fields) < 4 {
-		return false
-	}
+func _ApplyHeader(doc *OperationDoc, ctx *_DocParseContext, payload string) (applied bool) {
+	fields, quoted, _ := _SplitDirectiveFieldsWithQuotes(payload)
 
-	description, optionFields := _DescriptionAndOptions(fields, 3)
+	description, optionFields := _DescriptionAndOptions(fields, quoted, 3)
 	opts := _OptionMap(optionFields)
 	resp := _EnsureResponse(&doc.Operation, fields[0])
 	if resp.Headers == nil {
@@ -1020,13 +1144,13 @@ func _ApplyHeaderOptions(header *Header, opts map[string]string) {
 	_ApplyExtensions(&header.Extensions, opts)
 }
 
-func _ApplyLink(doc *OperationDoc, payload string) bool {
-	fields := _SplitDirectiveFields(payload)
+func _ApplyLink(doc *OperationDoc, payload string) (applied bool) {
+	fields, quoted, _ := _SplitDirectiveFieldsWithQuotes(payload)
 	if len(fields) < 3 {
 		return false
 	}
 
-	description, optionFields := _DescriptionAndOptions(fields, 3)
+	description, optionFields := _DescriptionAndOptions(fields, quoted, 3)
 	opts := _OptionMap(optionFields)
 	resp := _EnsureResponse(&doc.Operation, fields[0])
 	if resp.Links == nil {
@@ -1112,7 +1236,7 @@ func _ApplyLinkOptions(link *Link, opts map[string]string) {
 	_ApplyExtensions(&link.Extensions, opts)
 }
 
-func _ApplyExample(doc *OperationDoc, payload string) bool {
+func _ApplyExample(doc *OperationDoc, payload string) (applied bool) {
 	fields := _SplitDirectiveFields(payload)
 	if len(fields) < 2 {
 		return false
@@ -1124,20 +1248,24 @@ func _ApplyExample(doc *OperationDoc, payload string) bool {
 			return false
 		}
 
-		param := _EnsureOperationParameter(&doc.Operation, fields[1], fields[2])
-
-		if param.Examples == nil {
-			param.Examples = map[string]*Example{}
-		}
-
 		ex, ok := _ExampleFromFields(fields, 4)
 		if !ok {
 			return false
 		}
 
+		param := _EnsureOperationParameter(&doc.Operation, fields[1], fields[2])
+		if param.Examples == nil {
+			param.Examples = map[string]*Example{}
+		}
+
 		_MergeExampleMapEntry(param.Examples, fields[3], ex)
 	case "request":
 		if len(fields) < 3 {
+			return false
+		}
+
+		ex, ok := _ExampleFromFields(fields, 3)
+		if !ok {
 			return false
 		}
 
@@ -1150,14 +1278,14 @@ func _ApplyExample(doc *OperationDoc, payload string) bool {
 			mt.Examples = map[string]*Example{}
 		}
 
-		ex, ok := _ExampleFromFields(fields, 3)
-		if !ok {
-			return false
-		}
-
 		_MergeExampleMapEntry(mt.Examples, fields[2], ex)
 	case "response":
 		if len(fields) < 4 {
+			return false
+		}
+
+		ex, ok := _ExampleFromFields(fields, 4)
+		if !ok {
 			return false
 		}
 
@@ -1165,11 +1293,6 @@ func _ApplyExample(doc *OperationDoc, payload string) bool {
 		mt := _EnsureResponseMediaType(resp, fields[2])
 		if mt.Examples == nil {
 			mt.Examples = map[string]*Example{}
-		}
-
-		ex, ok := _ExampleFromFields(fields, 4)
-		if !ok {
-			return false
 		}
 
 		_MergeExampleMapEntry(mt.Examples, fields[3], ex)
@@ -1204,26 +1327,26 @@ func _ApplySecurity(doc *OperationDoc, payload string) bool {
 	return true
 }
 
-func _ApplyServer(doc *OperationDoc, payload string) bool {
-	fields := _SplitDirectiveFields(payload)
+func _ApplyServer(doc *OperationDoc, payload string) (applied bool) {
+	fields, quoted, _ := _SplitDirectiveFieldsWithQuotes(payload)
 	if len(fields) == 0 {
 		return false
 	}
 
-	description, _ := _DescriptionAndOptions(fields, 1)
+	description, _ := _DescriptionAndOptions(fields, quoted, 1)
 	server := _EnsureServer(&doc.Operation, fields[0])
 	_AppendDescriptionOnce(&server.Description, description)
 
 	return true
 }
 
-func _ApplyExternalDocs(doc *OperationDoc, payload string) bool {
-	fields := _SplitDirectiveFields(payload)
+func _ApplyExternalDocs(doc *OperationDoc, payload string) (applied bool) {
+	fields, quoted, _ := _SplitDirectiveFieldsWithQuotes(payload)
 	if len(fields) == 0 {
 		return false
 	}
 
-	description, _ := _DescriptionAndOptions(fields, 1)
+	description, _ := _DescriptionAndOptions(fields, quoted, 1)
 	if doc.Operation.ExternalDocs == nil {
 		doc.Operation.ExternalDocs = &ExternalDocumentation{}
 	}
@@ -1254,7 +1377,7 @@ func _ApplyCallback(doc *OperationDoc, payload string) bool {
 	return true
 }
 
-func _ApplyExtension(extensions *map[string]any, payload string) bool {
+func _ApplyExtension(extensions *map[string]any, payload string) (applied bool) {
 	key, raw := _TakeFirstField(payload)
 	if key == "" || !strings.HasPrefix(key, "x-") {
 		return false
@@ -1525,11 +1648,11 @@ func _SplitTagPayload(payload string) []string {
 	return out
 }
 
-func _DescriptionAndOptions(fields []string, start int) (string, []string) {
+func _DescriptionAndOptions(fields []string, quoted []bool, start int) (description string, options []string) {
 	var desc []string
 	i := start
 	for ; i < len(fields); i++ {
-		if _IsOptionField(fields[i]) {
+		if !quoted[i] && _IsOptionField(fields[i]) {
 			break
 		}
 
@@ -1539,11 +1662,12 @@ func _DescriptionAndOptions(fields []string, start int) (string, []string) {
 	return strings.Join(desc, " "), fields[i:]
 }
 
-func _IsOptionField(field string) bool {
-	if strings.Contains(field, "=") {
-		return true
-	}
+func _IsOptionField(field string) (ok bool) {
+	return strings.Contains(field, "=") || _IsFlagWord(field)
+}
 
+// _IsFlagWord reports whether field is a bare flag option.
+func _IsFlagWord(field string) (ok bool) {
 	switch field {
 	case "required", "optional", "deprecated", "allowEmptyValue", "allowReserved":
 		return true
@@ -1552,14 +1676,25 @@ func _IsOptionField(field string) bool {
 	}
 }
 
-func _OptionMap(fields []string) map[string]string {
-	opts := map[string]string{}
+// _PlainTextOptions are the options whose value is used as literal text, so a quoted value stands for the string it
+// quotes. Other values keep their quotes for the typed and JSON decoding that reads them.
+var _PlainTextOptions = map[string]bool{
+	"summary": true, "description": true, "externalValue": true, "style": true, "format": true,
+	"mediaType": true, "contentType": true, "content": true, "operationId": true, "operationRef": true,
+}
+
+func _OptionMap(fields []string) (opts map[string]string) {
+	opts = map[string]string{}
 	for _, field := range fields {
 		key, value, ok := strings.Cut(field, "=")
 		if !ok {
 			opts[field] = "true"
 
 			continue
+		}
+
+		if quoted, isQuoted := _QuotedString(value); isQuoted && _PlainTextOptions[key] {
+			value = quoted
 		}
 
 		opts[key] = value
@@ -1666,7 +1801,7 @@ func _ApplySchemaOptions(schema *Schema, opts map[string]string) {
 
 	if raw := opts["default"]; raw != "" {
 		prepareSchemaRefForSiblings(schema)
-		schema.Default = _ParseValue(raw)
+		schema.Default = _DocstringSchemaValue(schema, raw)
 	}
 
 	if raw := opts["enum"]; raw != "" {
@@ -1675,8 +1810,8 @@ func _ApplySchemaOptions(schema *Schema, opts map[string]string) {
 			schema.Enum, schema._RegisteredEnum = nil, false
 		}
 
-		for _, item := range strings.Split(raw, ",") {
-			schema.Enum = append(schema.Enum, _ParseValue(strings.TrimSpace(item)))
+		for item := range strings.SplitSeq(raw, ",") {
+			schema.Enum = append(schema.Enum, _DocstringSchemaValue(schema, item))
 		}
 	}
 
@@ -1688,6 +1823,30 @@ func _ApplySchemaOptions(schema *Schema, opts map[string]string) {
 			schema.Nullable = parsed
 		}
 	}
+}
+
+// _DocstringSchemaValue types a docstring default or enum item by schema, except that a complete JSON string literal
+// stands for the string it quotes, as docstrings decoded such values before they were typed by the schema.
+func _DocstringSchemaValue(schema *Schema, raw string) (value any) {
+	if quoted, isQuoted := _QuotedString(raw); isQuoted {
+		return quoted
+	}
+
+	return parseSchemaExample(schema, raw)
+}
+
+// _QuotedString decodes raw when it is one complete JSON string literal.
+func _QuotedString(raw string) (text string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, `"`) {
+		return "", false
+	}
+
+	if err := json.Unmarshal([]byte(trimmed), &text); err != nil {
+		return "", false
+	}
+
+	return text, true
 }
 
 func _SchemaFromType(typeToken string) *Schema {
@@ -1863,6 +2022,101 @@ func _NewASTSchemaBuilderWithState(
 	}
 
 	return b
+}
+
+// _StructSchemaWithDepths is _StructSchema that also returns the embedding depth of each promoted property, which an
+// embedding struct needs to let the shallowest promoted field win. promoting holds the embedded struct types of this
+// object's promotion chain only, so a self-embedding pointer stops while a regular field still builds its own object.
+func (b *_ASTSchemaBuilder) _StructSchemaWithDepths(st *ast.StructType, env map[string]_ASTSchemaArg, imports map[string]string, promoting map[*ast.TypeSpec]bool) (schema *Schema, depths map[string]int) {
+	props := map[string]*Schema{}
+	var promoted []_PromotedStruct
+	directRequired := map[string]bool{}
+	required := []string{}
+	var valueEmbeds []ast.Expr
+
+	for _, field := range st.Fields.List {
+		jsonTag, goaiTag := _ASTStructTags(field)
+
+		// Exclude before flattening so hidden embedded fields stay private.
+		if goaiTag == "-" || jsonTag == "-" {
+			continue
+		}
+
+		// An embedded field named by its json tag stays nested, as in encoding/json, even when its struct type is unexported.
+		names := field.Names
+		embeddedStruct := false
+		if tagName, _ := splitJSONTag(jsonTag, ""); len(names) == 0 && tagName != "" {
+			name := _ASTEmbeddedFieldName(field.Type)
+			names = []*ast.Ident{name}
+			if name != nil && b._TypeSpecs[name.Name] != nil {
+				_, embeddedStruct = b._TypeSpecs[name.Name].Type.(*ast.StructType)
+			}
+		}
+
+		if len(names) == 0 {
+			embedded, embeddedDepths := b._EmbeddedStructSchema(field.Type, env, imports, promoting)
+			if embedded != nil {
+				valueEmbed := !_ASTFieldIsPointer(field.Type)
+				promoted = append(promoted, _PromotedStruct{_Schema: embedded, _Depths: embeddedDepths, _ValueEmbed: valueEmbed})
+				if valueEmbed {
+					required = append(required, embedded.Required...)
+				}
+			}
+
+			if embedded == nil {
+				valueEmbeds = append(valueEmbeds, field.Type)
+			}
+
+			continue
+		}
+
+		_, omitempty := splitJSONTag(jsonTag, "")
+
+		// A type parameter field is optional exactly when its bound argument is, read in that argument's imports.
+		requiredType, requiredImports := field.Type, imports
+		if ident, ok := field.Type.(*ast.Ident); ok && env[ident.Name]._Expr != nil {
+			requiredType, requiredImports = env[ident.Name]._Expr, env[ident.Name]._Imports
+		}
+
+		for _, name := range names {
+			if name == nil || !name.IsExported() && !embeddedStruct {
+				continue
+			}
+
+			propName, fieldOmitempty := splitJSONTag(jsonTag, name.Name)
+			fieldSchema := b._SchemaFromExpr(field.Type, env, imports)
+			if goaiTag != "" {
+				applyGoaiTag(fieldSchema, goaiTag)
+			}
+
+			// The later of two direct fields with the same JSON name replaces the earlier, so it alone decides required.
+			props[propName] = fieldSchema
+			directRequired[propName] = !omitempty && !fieldOmitempty && !_ASTFieldIsPointer(requiredType) && !b._ASTFieldIsJSONValueWrapper(requiredType, env, requiredImports)
+			if directRequired[propName] {
+				required = append(required, propName)
+			}
+		}
+	}
+
+	required, depths = _PromoteEmbeddedFields(props, promoted, required, directRequired)
+
+	// Type the embeds that are not promoted only when the struct may be one of them, since typing registers components
+	// that an object schema would leave unreferenced.
+	if len(props) == 0 && len(required) == 0 {
+		var embeddedSchemas []*Schema
+		for _, expr := range valueEmbeds {
+			fieldSchema := b._SchemaFromExpr(expr, env, imports)
+			if fieldSchema != nil && fieldSchema.Ref == "" && fieldSchema.Type != "object" {
+				embeddedSchemas = append(embeddedSchemas, fieldSchema)
+			}
+		}
+
+		if len(embeddedSchemas) == 1 {
+			return embeddedSchemas[0], depths
+		}
+	}
+
+	return &Schema{Type: "object", Properties: props, Required: required}, depths
 }
 
 func _ASTFuncHasTextMarshalerSignature(fn *ast.FuncDecl) bool {
@@ -2204,21 +2458,35 @@ func (b *_ASTSchemaBuilder) _SelectorNamesCurrentPackage(name string) bool {
 	return b._SelfAliases[name]
 }
 
-func (b *_ASTSchemaBuilder) _SchemaFromTypeSpec(typeName string, typeSpec *ast.TypeSpec) *Schema {
-	return b._SchemaFromTypeSpecWithEnv(typeName, typeSpec, nil)
-}
-
-func (b *_ASTSchemaBuilder) _SchemaFromTypeSpecWithArgs(typeName string, typeSpec *ast.TypeSpec, args []_ASTSchemaArg, imports map[string]string) *Schema {
-	env := b._TypeParamEnv(typeSpec, args, imports)
+// _SchemaFromTypeSpec names a non-generic type after typeName, or, when sanitizing changes typeName, after the
+// sanitized name plus the hash of the package path and name that reflection appends, so both paths share one key.
+func (b *_ASTSchemaBuilder) _SchemaFromTypeSpec(typeName string, typeSpec *ast.TypeSpec) (schema *Schema) {
 	componentTypeName := typeName
-	if len(args) > 0 {
-		componentTypeName += "." + _SchemaExprComponentSuffix(args, imports)
+	if sanitized := _SanitizeComponentName(typeName); sanitized != typeName {
+		componentTypeName = sanitized + "." + _IdentityHash(b._PkgPath+"\x00"+typeName)
 	}
 
-	return b._SchemaFromTypeSpecWithEnv(componentTypeName, typeSpec, env)
+	return b._SchemaFromTypeSpecWithEnv(componentTypeName, typeName, typeSpec, nil)
 }
 
-func (b *_ASTSchemaBuilder) _SchemaFromTypeSpecWithEnv(typeName string, typeSpec *ast.TypeSpec, env map[string]_ASTSchemaArg) *Schema {
+func (b *_ASTSchemaBuilder) _SchemaFromTypeSpecWithArgs(typeName string, typeSpec *ast.TypeSpec, args []_ASTSchemaArg, imports map[string]string) (schema *Schema) {
+	env := b._TypeParamEnv(typeSpec, args, imports)
+	componentTypeName, identity := typeName, typeName
+	if len(args) > 0 {
+		suffix, argIdentity, lossless := _SchemaExprComponentSuffix(args, imports, b._PkgPath)
+		componentTypeName += "." + suffix
+		identity += "[" + argIdentity + "]"
+		if !lossless || _SanitizeComponentName(typeName) != typeName {
+			componentTypeName = _SanitizeComponentName(componentTypeName) + "." + _IdentityHash(b._PkgPath+"\x00"+identity)
+		}
+	}
+
+	return b._SchemaFromTypeSpecWithEnv(componentTypeName, identity, typeSpec, env)
+}
+
+// _SchemaFromTypeSpecWithEnv names the component after typeName and tells components apart by identity, the type
+// spelled before sanitizing, so instantiations whose names sanitize alike stay distinct.
+func (b *_ASTSchemaBuilder) _SchemaFromTypeSpecWithEnv(typeName string, identity string, typeSpec *ast.TypeSpec, env map[string]_ASTSchemaArg) (schema *Schema) {
 	if _, ok := typeSpec.Type.(*ast.StructType); !ok {
 		schema := b._SchemaFromExpr(typeSpec.Type, env, b._TypeSpecImports[typeSpec])
 		if err := _ApplyRegisteredEnum(schema, b._PkgPath, typeSpec.Name.Name, b._EnumValues); err != nil && b._Errors != nil {
@@ -2234,13 +2502,13 @@ func (b *_ASTSchemaBuilder) _SchemaFromTypeSpecWithEnv(typeName string, typeSpec
 		}
 	}
 
-	componentName := b._ComponentName(typeName, typeSpec)
+	componentName := b._ComponentName(typeName, typeSpec, identity)
 	if b._TypeSpecImplementsTextMarshaler(typeSpec) {
 		if componentName == "" {
 			return &Schema{Type: "string"}
 		}
 
-		componentName = b._DisambiguatedComponentName(componentName, typeName)
+		componentName = b._DisambiguatedComponentName(componentName, typeName, identity)
 		if _, exists := b._Components[componentName]; !exists {
 			b._Components[componentName] = &Schema{Type: "string"}
 			b._ComponentPkgs[componentName] = b._PkgPath
@@ -2252,7 +2520,7 @@ func (b *_ASTSchemaBuilder) _SchemaFromTypeSpecWithEnv(typeName string, typeSpec
 	if componentName == "" {
 		return b._SchemaFromExpr(typeSpec.Type, env, b._TypeSpecImports[typeSpec])
 	}
-	componentName = b._DisambiguatedComponentName(componentName, typeName)
+	componentName = b._DisambiguatedComponentName(componentName, typeName, identity)
 
 	if _, exists := b._Components[componentName]; exists {
 		return &Schema{Ref: "#/components/schemas/" + componentName}
@@ -2271,14 +2539,38 @@ func (b *_ASTSchemaBuilder) _SchemaFromTypeSpecWithEnv(typeName string, typeSpec
 	return &Schema{Ref: "#/components/schemas/" + componentName}
 }
 
-func (b *_ASTSchemaBuilder) _JSONValueWrapperSchema(typeSpec *ast.TypeSpec, env map[string]_ASTSchemaArg) *Schema {
+func (b *_ASTSchemaBuilder) _JSONValueWrapperSchema(typeSpec *ast.TypeSpec, env map[string]_ASTSchemaArg) (schema *Schema) {
+	valueExpr := _ASTJSONValueWrapperValueExpr(typeSpec)
+	if valueExpr == nil {
+		return nil
+	}
+
+	schema = b._SchemaFromExpr(valueExpr, env, b._TypeSpecImports[typeSpec])
+	if schema == nil {
+		return nil
+	}
+
+	if schema.Ref != "" {
+		return &Schema{
+			Nullable: true,
+			AllOf:    []*Schema{schema},
+		}
+	}
+
+	schema.Nullable = true
+
+	return schema
+}
+
+// _ASTJSONValueWrapperValueExpr returns the Value field type when typeSpec has the Set bool and Value fields of a JSON
+// value wrapper, or nil. It types nothing, so checking the shape registers no component.
+func _ASTJSONValueWrapperValueExpr(typeSpec *ast.TypeSpec) (valueExpr ast.Expr) {
 	st, ok := typeSpec.Type.(*ast.StructType)
 	if !ok {
 		return nil
 	}
 
 	var hasSet bool
-	var valueExpr ast.Expr
 	for _, field := range st.Fields.List {
 		for _, name := range field.Names {
 			if name == nil {
@@ -2296,25 +2588,11 @@ func (b *_ASTSchemaBuilder) _JSONValueWrapperSchema(typeSpec *ast.TypeSpec, env 
 		}
 	}
 
-	if !hasSet || valueExpr == nil {
+	if !hasSet {
 		return nil
 	}
 
-	schema := b._SchemaFromExpr(valueExpr, env, b._TypeSpecImports[typeSpec])
-	if schema == nil {
-		return nil
-	}
-
-	if schema.Ref != "" {
-		return &Schema{
-			Nullable: true,
-			AllOf:    []*Schema{schema},
-		}
-	}
-
-	schema.Nullable = true
-
-	return schema
+	return valueExpr
 }
 
 func (b *_ASTSchemaBuilder) _TypeSpecImplementsTextMarshaler(typeSpec *ast.TypeSpec) bool {
@@ -2454,62 +2732,25 @@ func (b *_ASTSchemaBuilder) _SchemaFromExpr(expr ast.Expr, env map[string]_ASTSc
 }
 
 func (b *_ASTSchemaBuilder) _StructSchema(st *ast.StructType, env map[string]_ASTSchemaArg, imports map[string]string) (schema *Schema) {
-	props := map[string]*Schema{}
-	required := []string{}
-	embeddedSchemas := []*Schema{}
+	schema, _ = b._StructSchemaWithDepths(st, env, imports, map[*ast.TypeSpec]bool{})
 
-	for _, field := range st.Fields.List {
-		jsonTag, goaiTag := _ASTStructTags(field)
+	return schema
+}
 
-		// Exclude before flattening so hidden embedded fields stay private.
-		if goaiTag == "-" || jsonTag == "-" {
-			continue
-		}
-
-		if len(field.Names) == 0 {
-			embedded := b._EmbeddedStructSchema(field.Type, env, imports)
-			if embedded != nil {
-				for name, schema := range embedded.Properties {
-					props[name] = schema
-				}
-
-				required = append(required, embedded.Required...)
-			}
-
-			if embedded == nil {
-				fieldSchema := b._SchemaFromExpr(field.Type, env, imports)
-				if fieldSchema != nil && fieldSchema.Ref == "" && fieldSchema.Type != "object" {
-					embeddedSchemas = append(embeddedSchemas, fieldSchema)
-				}
-			}
-
-			continue
-		}
-
-		_, omitempty := splitJSONTag(jsonTag, "")
-		for _, name := range field.Names {
-			if name == nil || !name.IsExported() {
-				continue
-			}
-
-			propName, fieldOmitempty := splitJSONTag(jsonTag, name.Name)
-			fieldSchema := b._SchemaFromExpr(field.Type, env, imports)
-			if goaiTag != "" {
-				applyGoaiTag(fieldSchema, goaiTag)
-			}
-
-			props[propName] = fieldSchema
-			if !omitempty && !fieldOmitempty && !_ASTFieldIsPointer(field.Type) && !b._ASTFieldIsJSONValueWrapper(field.Type, env, imports) {
-				required = append(required, propName)
-			}
-		}
+// _ASTEmbeddedFieldName returns the Go field name of an embedded field, which is its unqualified type name.
+func _ASTEmbeddedFieldName(expr ast.Expr) (name *ast.Ident) {
+	switch t := _ASTUnwrapStarExpr(expr).(type) {
+	case *ast.Ident:
+		return t
+	case *ast.SelectorExpr:
+		return t.Sel
+	case *ast.IndexExpr:
+		return _ASTEmbeddedFieldName(t.X)
+	case *ast.IndexListExpr:
+		return _ASTEmbeddedFieldName(t.X)
+	default:
+		return nil
 	}
-
-	if len(props) == 0 && len(required) == 0 && len(embeddedSchemas) == 1 {
-		return embeddedSchemas[0]
-	}
-
-	return &Schema{Type: "object", Properties: props, Required: required}
 }
 
 func (b *_ASTSchemaBuilder) _ASTFieldIsJSONValueWrapper(expr ast.Expr, env map[string]_ASTSchemaArg, imports map[string]string) bool {
@@ -2540,25 +2781,57 @@ func (b *_ASTSchemaBuilder) _SchemaTypeForJSONValueWrapperExpr(expr ast.Expr, en
 	return "", nil, false
 }
 
-func (b *_ASTSchemaBuilder) _EmbeddedStructSchema(expr ast.Expr, env map[string]_ASTSchemaArg, imports map[string]string) *Schema {
-	switch t := expr.(type) {
-	case *ast.StructType:
-		return b._StructSchema(t, env, imports)
-	case *ast.Ident:
-		typeSpec := b._TypeSpecs[t.Name]
-		if typeSpec == nil {
-			return nil
-		}
-
-		st, ok := typeSpec.Type.(*ast.StructType)
-		if !ok {
-			return nil
-		}
-
-		return b._StructSchema(st, env, b._TypeSpecImports[typeSpec])
-	default:
-		return nil
+func (b *_ASTSchemaBuilder) _EmbeddedStructSchema(expr ast.Expr, env map[string]_ASTSchemaArg, imports map[string]string, promoting map[*ast.TypeSpec]bool) (schema *Schema, depths map[string]int) {
+	expr = _ASTUnwrapStarExpr(expr)
+	if st, ok := expr.(*ast.StructType); ok {
+		return b._StructSchemaWithDepths(st, env, imports, promoting)
 	}
+
+	var indices []ast.Expr
+	switch t := expr.(type) {
+	case *ast.IndexExpr:
+		expr, indices = t.X, []ast.Expr{t.Index}
+	case *ast.IndexListExpr:
+		expr, indices = t.X, t.Indices
+	}
+
+	// time.Time encodes as one JSON string, so the caller types it instead of promoting its fields.
+	if sel, ok := expr.(*ast.SelectorExpr); ok {
+		if pkg, ok := sel.X.(*ast.Ident); ok && sel.Sel.Name == "Time" && imports[pkg.Name] == "time" {
+			return nil, nil
+		}
+	}
+
+	typeName, builder, ok := b._SchemaTypeForExpr(expr, imports)
+	if !ok {
+		return nil, nil
+	}
+
+	typeSpec := builder._TypeSpecs[typeName]
+	st, ok := typeSpec.Type.(*ast.StructType)
+	if !ok {
+		return nil, nil
+	}
+
+	// A JSON value wrapper encodes as its Value, so, as in the reflection path, the caller types it instead of
+	// promoting its fields.
+	if builder._JSONValueTypes[typeName] && _ASTJSONValueWrapperValueExpr(typeSpec) != nil {
+		return nil, nil
+	}
+
+	// A type already being promoted only repeats shallower fields, which win anyway.
+	if promoting[typeSpec] {
+		return &Schema{Type: "object"}, nil
+	}
+
+	promoting[typeSpec] = true
+	defer delete(promoting, typeSpec)
+
+	// The embedded type sees only its own type parameters, bound to the embed's arguments as the embedding struct
+	// resolves them, as _SchemaFromTypeSpecWithArgs binds them for a field.
+	typeEnv := builder._TypeParamEnv(typeSpec, _ResolveSchemaArgs(indices, env, imports), imports)
+
+	return builder._StructSchemaWithDepths(st, typeEnv, builder._TypeSpecImports[typeSpec], promoting)
 }
 
 func (b *_ASTSchemaBuilder) _ImportedBuilderForAlias(alias string, imports map[string]string) (*_ASTSchemaBuilder, bool) {
@@ -3046,21 +3319,205 @@ func _ResolveSchemaArg(expr ast.Expr, env map[string]_ASTSchemaArg, imports map[
 	}
 }
 
-func _SchemaExprComponentSuffix(args []_ASTSchemaArg, imports map[string]string) string {
+// _SchemaExprComponentSuffix returns the readable component suffix for args, their canonical identity, and whether the
+// suffix is lossless: it survives sanitizing unchanged and every argument is spelled fully by the readable form. Bare
+// identifiers in args are qualified with pkg.
+func _SchemaExprComponentSuffix(args []_ASTSchemaArg, imports map[string]string, pkg string) (suffix string, identity string, lossless bool) {
 	parts := make([]string, 0, len(args))
+	identities := make([]string, 0, len(args))
+	lossless = true
 	for _, arg := range args {
 		argImports := arg._Imports
 		if argImports == nil {
 			argImports = imports
 		}
 
-		parts = append(parts, _SanitizeComponentName(_SchemaExprName(arg._Expr, argImports)))
+		name := _SchemaExprName(arg._Expr, argImports)
+		sanitized := _SanitizeComponentName(name)
+		argIdentity, argLossless := _SchemaExprIdentity(arg._Expr, argImports, pkg)
+		parts = append(parts, sanitized)
+		identities = append(identities, argIdentity)
+		lossless = lossless && argLossless && sanitized == name
 	}
 
-	return strings.Join(parts, ".")
+	return strings.Join(parts, "."), strings.Join(identities, ","), lossless
 }
 
-func _SchemaExprName(expr ast.Expr, imports map[string]string) string {
+// _ReflectBuiltinNames spells each predeclared type the way reflect names it.
+var _ReflectBuiltinNames = map[string]string{
+	"bool": "bool", "string": "string", "error": "error", "uintptr": "uintptr",
+	"int": "int", "int8": "int8", "int16": "int16", "int32": "int32", "int64": "int64",
+	"uint": "uint", "uint8": "uint8", "uint16": "uint16", "uint32": "uint32", "uint64": "uint64",
+	"float32": "float32", "float64": "float64", "complex64": "complex64", "complex128": "complex128",
+	"byte": "uint8", "rune": "int32", "any": "interface {}",
+}
+
+// _LookalikeWords are the words readable keys spell pointers, slices, arrays, and maps with; a type or package named
+// one of them could spell like another type.
+var _LookalikeWords = map[string]bool{"ptr": true, "array": true, "map": true}
+
+// _LossyImportPath reports whether the readable spelling of importPath, with "/" turned into ".", could spell another
+// path: a segment is named like a lookalike word, or a segment after the first, the host, has a dot.
+func _LossyImportPath(importPath string) (lossy bool) {
+	for i, segment := range strings.Split(importPath, "/") {
+		if _LookalikeWords[segment] || i > 0 && strings.Contains(segment, ".") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// _UnmatchedIdentityPrefix marks an identity spelled in a form reflect never produces, so it never equals a reflected
+// type's identity.
+const _UnmatchedIdentityPrefix = "?"
+
+// _SchemaExprIdentity spells expr the way reflect's Type.Name spells a type argument: identifiers qualified with pkg,
+// import aliases resolved to import paths at every depth, array lengths and struct fields with their tags kept, so
+// that b._PkgPath+"\x00"+identity equals a reflected type's PkgPath()+"\x00"+Name() exactly when both name the same
+// type, and distinct types never share a spelling. A type it cannot spell as reflect does, such as a func or interface
+// type or a struct with an embedded field, carries _UnmatchedIdentityPrefix. lossless reports whether the readable
+// component name spells expr fully: identifiers, selectors, pointers, slices, maps, and generic instantiations of those.
+func _SchemaExprIdentity(expr ast.Expr, imports map[string]string, pkg string) (identity string, lossless bool) {
+	switch t := expr.(type) {
+	case *ast.Ident:
+		if builtin, ok := _ReflectBuiltinNames[t.Name]; ok {
+			return builtin, true
+		}
+
+		if pkg == "" {
+			return t.Name, !_LookalikeWords[t.Name]
+		}
+
+		return _ReflectPkgPath(pkg) + "." + t.Name, !_LookalikeWords[t.Name]
+	case *ast.SelectorExpr:
+		if x, ok := t.X.(*ast.Ident); ok {
+			if importPath := imports[x.Name]; importPath != "" {
+				return _ReflectPkgPath(importPath) + "." + t.Sel.Name, !_LookalikeWords[t.Sel.Name] && !_LossyImportPath(importPath)
+			}
+
+			// A selector without an import, such as one naming the current package, keeps its readable spelling;
+			// reflect never spells a package by its bare name, so it stays unmatched.
+			return _UnmatchedIdentityPrefix + x.Name + "." + t.Sel.Name, true
+		}
+
+		x, _ := _SchemaExprIdentity(t.X, imports, pkg)
+
+		return _UnmatchedIdentityPrefix + x + "." + t.Sel.Name, false
+	case *ast.StarExpr:
+		x, xLossless := _SchemaExprIdentity(t.X, imports, pkg)
+
+		return "*" + x, xLossless
+	case *ast.ParenExpr:
+		x, _ := _SchemaExprIdentity(t.X, imports, pkg)
+
+		return x, false
+	case *ast.ArrayType:
+		elt, eltLossless := _SchemaExprIdentity(t.Elt, imports, pkg)
+		if t.Len == nil {
+			return "[]" + elt, eltLossless
+		}
+
+		length := types.ExprString(t.Len)
+		if _, err := strconv.ParseUint(length, 10, 64); err != nil || strings.HasPrefix(length, "0") && length != "0" {
+			return _UnmatchedIdentityPrefix + "[" + length + "]" + elt, false
+		}
+
+		return "[" + length + "]" + elt, false
+	case *ast.MapType:
+		key, keyLossless := _SchemaExprIdentity(t.Key, imports, pkg)
+		value, valueLossless := _SchemaExprIdentity(t.Value, imports, pkg)
+
+		return "map[" + key + "]" + value, keyLossless && valueLossless
+	case *ast.ChanType:
+		value, _ := _SchemaExprIdentity(t.Value, imports, pkg)
+		switch t.Dir {
+		case ast.SEND:
+			return "chan<- " + value, false
+		case ast.RECV:
+			return "<-chan " + value, false
+		default:
+			return "chan " + value, false
+		}
+	case *ast.StructType:
+		return _StructExprIdentity(t, imports, pkg), false
+	case *ast.IndexExpr:
+		x, xLossless := _SchemaExprIdentity(t.X, imports, pkg)
+		index, indexLossless := _SchemaExprIdentity(t.Index, imports, pkg)
+
+		return x + "[" + index + "]", xLossless && indexLossless
+	case *ast.IndexListExpr:
+		x, lossless := _SchemaExprIdentity(t.X, imports, pkg)
+		indices := make([]string, 0, len(t.Indices))
+		for _, index := range t.Indices {
+			indexIdentity, indexLossless := _SchemaExprIdentity(index, imports, pkg)
+			indices = append(indices, indexIdentity)
+			lossless = lossless && indexLossless
+		}
+
+		return x + "[" + strings.Join(indices, ",") + "]", lossless
+	default:
+		// Only func and interface types reach here; their source text is identity enough among docs.
+		return _UnmatchedIdentityPrefix + types.ExprString(expr), false
+	}
+}
+
+// _StructExprIdentity spells a struct type as reflect does, struct { A int "tag"; B string }, with every field type
+// spelled by _SchemaExprIdentity. An embedded field, which reflect spells differently, makes it unmatched.
+func _StructExprIdentity(t *ast.StructType, imports map[string]string, pkg string) (identity string) {
+	var fields []string
+	matched := true
+	for _, field := range t.Fields.List {
+		fieldType, _ := _SchemaExprIdentity(field.Type, imports, pkg)
+		tag := ""
+		if field.Tag != nil {
+			unquoted, err := strconv.Unquote(field.Tag.Value)
+			matched = matched && err == nil
+			tag = " " + strconv.Quote(unquoted)
+		}
+
+		matched = matched && len(field.Names) > 0
+		for _, name := range field.Names {
+			fields = append(fields, name.Name+" "+fieldType+tag)
+		}
+
+		if len(field.Names) == 0 {
+			fields = append(fields, fieldType+tag)
+		}
+	}
+
+	identity = "struct {}"
+	if len(fields) > 0 {
+		identity = "struct { " + strings.Join(fields, "; ") + " }"
+	}
+
+	if !matched {
+		return _UnmatchedIdentityPrefix + identity
+	}
+
+	return identity
+}
+
+// _ReflectPkgPath escapes importPath as reflect spells it inside a type name: in the last path element, dots and a few
+// other bytes become %xx.
+func _ReflectPkgPath(importPath string) (escaped string) {
+	lastSlash := strings.LastIndexByte(importPath, '/')
+	var b strings.Builder
+	for i := 0; i < len(importPath); i++ {
+		c := importPath[i]
+		if c <= ' ' || c == '.' && i > lastSlash || c == '%' || c == '"' || c >= 0x7F {
+			fmt.Fprintf(&b, "%%%02x", c)
+
+			continue
+		}
+
+		b.WriteByte(c)
+	}
+
+	return b.String()
+}
+
+func _SchemaExprName(expr ast.Expr, imports map[string]string) (name string) {
 	switch t := expr.(type) {
 	case *ast.Ident:
 		return t.Name
@@ -3076,6 +3533,8 @@ func _SchemaExprName(expr ast.Expr, imports map[string]string) string {
 		return "ptr." + _SchemaExprName(t.X, imports)
 	case *ast.ArrayType:
 		return "array." + _SchemaExprName(t.Elt, imports)
+	case *ast.MapType:
+		return "map." + _SchemaExprName(t.Key, imports) + "." + _SchemaExprName(t.Value, imports)
 	case *ast.IndexExpr:
 		return _SchemaExprName(t.X, imports) + "." + _SchemaExprName(t.Index, imports)
 	case *ast.IndexListExpr:
@@ -3087,7 +3546,8 @@ func _SchemaExprName(expr ast.Expr, imports map[string]string) string {
 
 		return strings.Join(parts, ".")
 	default:
-		return "type"
+		// Name other type literals by their source text so distinct arguments keep distinct components.
+		return types.ExprString(expr)
 	}
 }
 
@@ -3106,25 +3566,27 @@ func _SanitizeComponentName(name string) string {
 	return b.String()
 }
 
-func (b *_ASTSchemaBuilder) _ComponentName(typeName string, typeSpec *ast.TypeSpec) string {
+// _ComponentName names the component of typeName, spelled for a key, whose identity is spelled as
+// _SchemaFromTypeSpecWithEnv records it; a key the package path makes invalid is hashed as reflection hashes it.
+func (b *_ASTSchemaBuilder) _ComponentName(typeName string, typeSpec *ast.TypeSpec, identity string) (name string) {
 	if typeName == "" {
 		return ""
 	}
 
-	if name := b._CustomComponentName(typeName, typeSpec); name != "" {
-		return name
+	if custom := b._CustomComponentName(typeName, typeSpec); custom != "" {
+		return custom
 	}
 
 	if b._PkgPath == "" {
 		return typeName
 	}
 
-	name := shortPkgName(b._PkgPath) + "." + typeName
+	name = shortPkgName(b._PkgPath) + "." + typeName
 	if b._RootPkgPath != "" && b._PkgPath != b._RootPkgPath {
-		return _FullOperationDocSchemaComponentName(name, b._PkgPath)
+		name = _FullOperationDocSchemaComponentName(name, b._PkgPath)
 	}
 
-	return name
+	return _ComponentKey(name, b._PkgPath+"\x00"+identity)
 }
 
 func (b *_ASTSchemaBuilder) _CustomComponentName(typeName string, typeSpec *ast.TypeSpec) string {
@@ -3146,25 +3608,29 @@ func (b *_ASTSchemaBuilder) _CustomComponentName(typeName string, typeSpec *ast.
 	return name + suffix
 }
 
-func (b *_ASTSchemaBuilder) _DisambiguatedComponentName(name string, typeName string) string {
-	owner := b._PkgPath + "\x00" + typeName
+func (b *_ASTSchemaBuilder) _DisambiguatedComponentName(name string, typeName string, identity string) (unique string) {
+	owner := b._PkgPath + "\x00" + identity
 	if existing, ok := b._ComponentOwners[name]; !ok || existing == owner {
 		b._ComponentOwners[name] = owner
 
 		return name
 	}
 
-	full := strings.ReplaceAll(b._PkgPath, "/", ".") + "." + typeName
-	b._ComponentOwners[full] = owner
+	unique = _ComponentKey(strings.ReplaceAll(b._PkgPath, "/", ".")+"."+typeName, owner)
+	if existing, ok := b._ComponentOwners[unique]; ok && existing != owner {
+		unique += "." + _IdentityHash(owner)
+	}
 
-	return full
+	b._ComponentOwners[unique] = owner
+
+	return unique
 }
 
-func _SchemaFromIdent(name string) *Schema {
+func _SchemaFromIdent(name string) (schema *Schema) {
 	switch name {
 	case "bool":
 		return &Schema{Type: "boolean"}
-	case "int", "int8", "int16", "int32", "uint", "uint8", "uint16", "uint32":
+	case "int", "int8", "int16", "int32", "rune", "uint", "uint8", "byte", "uint16", "uint32":
 		return &Schema{Type: "integer", Format: "int32"}
 	case "int64", "uint64":
 		return &Schema{Type: "integer", Format: "int64"}
@@ -3329,6 +3795,264 @@ func _EnsureRequestMediaType(body *RequestBody, mediaType string) *MediaType {
 	return mt
 }
 
+// _SlotClass is the kind of token a positional directive slot accepts.
+type _SlotClass int
+
+const (
+	// _SlotStatus accepts default, a three-digit status starting 1-5, or a range 1XX..5XX.
+	_SlotStatus _SlotClass = iota
+	// _SlotRequirement accepts required, optional, true, false, yes, or no, in any case.
+	_SlotRequirement
+	// _SlotMedia accepts a media type, which contains "/" and may carry parameters such as ;charset=utf-8.
+	_SlotMedia
+	// _SlotType accepts a type token: no "=" and not a bare flag word such as required.
+	_SlotType
+	// _SlotPlain accepts any token that is not empty and not a key=value option; flag words are names here.
+	_SlotPlain
+	// _SlotMethod accepts an OpenAPI operation method: GET, PUT, POST, DELETE, OPTIONS, HEAD, PATCH, or TRACE, in
+	// any case.
+	_SlotMethod
+	// _SlotPath accepts a path, which starts with "/" and may contain anything after it, = included.
+	_SlotPath
+)
+
+// _DirectiveSlots lists the classes of each directive's leading positional tokens. Directives that branch on their
+// first token, example and example.description, have one table per branch keyed "<directive> <branch>", covering the
+// tokens after the branch word. A quoted token fills a slot when its content fits the slot's class.
+var _DirectiveSlots = map[string][]_SlotClass{
+	"endpoint":                     {_SlotMethod, _SlotPath},
+	"param":                        {_SlotPlain, _SlotPlain, _SlotType, _SlotRequirement},
+	"requestBody":                  {_SlotRequirement, _SlotMedia, _SlotType},
+	"response":                     {_SlotStatus},
+	"header":                       {_SlotStatus, _SlotPlain, _SlotType},
+	"link":                         {_SlotStatus, _SlotPlain, _SlotPlain},
+	"security":                     {_SlotPlain},
+	"callback":                     {_SlotPlain},
+	"extension":                    {_SlotPlain},
+	"example param":                {_SlotPlain, _SlotPlain, _SlotPlain},
+	"example request":              {_SlotMedia, _SlotPlain},
+	"example response":             {_SlotStatus, _SlotMedia, _SlotPlain},
+	"param.description":            {_SlotPlain, _SlotPlain},
+	"response.description":         {_SlotStatus},
+	"header.description":           {_SlotStatus, _SlotPlain},
+	"link.description":             {_SlotStatus, _SlotPlain},
+	"example.description param":    {_SlotPlain, _SlotPlain, _SlotPlain},
+	"example.description request":  {_SlotMedia, _SlotPlain},
+	"example.description response": {_SlotStatus, _SlotMedia, _SlotPlain},
+}
+
+// _UnslottedDirectives take free text or a list, or a URL that may contain "=", so they have no slot table.
+var _UnslottedDirectives = map[string]bool{
+	"summary": true, "description": true, "operationId": true, "tag": true, "deprecated": true, "fragment": true,
+	"server": true, "externalDocs": true, "operation.description": true, "requestBody.description": true,
+	"server.description": true, "externalDocs.description": true,
+}
+
+// _ValidDirectiveSlots reports whether payload's leading tokens fit the slot table of directive name; a directive
+// without a table passes. It runs before a directive changes anything, so a description or option can never stand
+// in for a missing positional token.
+func _ValidDirectiveSlots(name string, payload string) (ok bool) {
+	// An empty quoted token stays in its position, so it fails the slot it stands in.
+	tokens, _ := _SplitDirectiveTokens(payload)
+	key := name
+	branched := name == "example" || name == "example.description"
+	if branched {
+		if len(tokens) == 0 {
+			return false
+		}
+
+		key = name + " " + tokens[0]._Text
+		tokens = tokens[1:]
+	}
+
+	// A branched directive applies only under a branch word its table has, param, request, or response, which are
+	// exactly the branches its apply switch handles; an empty or unknown word is no branch.
+	slots, slotted := _DirectiveSlots[key]
+	if !slotted {
+		return !branched
+	}
+
+	if len(tokens) < len(slots) {
+		return false
+	}
+
+	for i, class := range slots {
+		if !_SlotAccepts(class, tokens[i]._Text) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// _SlotAccepts reports whether token, unquoted, fits class. A quoted token can carry blank space, which only a plain
+// slot, a type spelling, or the parameters of a media type may hold.
+func _SlotAccepts(class _SlotClass, token string) (ok bool) {
+	switch class {
+	case _SlotStatus:
+		if token == "default" {
+			return true
+		}
+
+		if len(token) != 3 || token[0] < '1' || token[0] > '5' {
+			return false
+		}
+
+		return token[1:] == "XX" || token[1] >= '0' && token[1] <= '9' && token[2] >= '0' && token[2] <= '9'
+	case _SlotRequirement:
+		switch strings.ToLower(token) {
+		case "required", "optional", "true", "false", "yes", "no":
+			return true
+		default:
+			return false
+		}
+	case _SlotMedia:
+		mediaType, _, _ := strings.Cut(token, ";")
+
+		return strings.Contains(mediaType, "/") && !strings.Contains(mediaType, "=") && !_HasSpace(mediaType)
+	case _SlotMethod:
+		switch strings.ToUpper(token) {
+		case "GET", "PUT", "POST", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE":
+			return true
+		default:
+			return false
+		}
+	case _SlotPath:
+		return strings.HasPrefix(token, "/") && !_HasSpace(token)
+	case _SlotType:
+		return !_IsOptionToken(token) && !_IsFlagWord(token) && _IsTypeSpelling(token)
+	default:
+		// A plain token such as a parameter name may be a flag word: a query parameter can be named deprecated.
+		return strings.TrimSpace(token) != "" && !_IsOptionToken(token)
+	}
+}
+
+// _HasSpace reports whether token holds blank space.
+func _HasSpace(token string) (found bool) {
+	return strings.IndexFunc(token, unicode.IsSpace) >= 0
+}
+
+// _IsTypeSpelling reports whether token spells a type the type readers accept: a #/ reference, a $ref: or ref:
+// target, array: followed by a type spelling, or a Go type expression, which includes the OpenAPI type words such as
+// object and string. A description such as "Created." is none of these; a one-word one such as Desc reads as a type.
+func _IsTypeSpelling(token string) (ok bool) {
+	if strings.HasPrefix(token, "#/") {
+		return !_HasSpace(token)
+	}
+
+	for _, prefix := range []string{"$ref:", "ref:"} {
+		if target, found := strings.CutPrefix(token, prefix); found {
+			return target != "" && !_HasSpace(target)
+		}
+	}
+
+	if item, found := strings.CutPrefix(token, "array:"); found {
+		return _IsTypeSpelling(item)
+	}
+
+	expr, err := parser.ParseExpr(token)
+
+	return err == nil && _IsTypeExpr(expr)
+}
+
+// _IsTypeExpr reports whether expr is a type by Go's type grammar at every depth: a value expression such as a+b, 42,
+// or f() anywhere, or an array length other than an integer literal, makes it a value.
+func _IsTypeExpr(expr ast.Expr) (ok bool) {
+	switch t := expr.(type) {
+	case *ast.Ident:
+		return true
+	case *ast.SelectorExpr:
+		return _IsQualifiedName(t.X)
+	case *ast.ParenExpr:
+		return _IsTypeExpr(t.X)
+	case *ast.StarExpr:
+		return _IsTypeExpr(t.X)
+	case *ast.ArrayType:
+		length, isLiteral := t.Len.(*ast.BasicLit)
+
+		return (t.Len == nil || isLiteral && length.Kind == token.INT) && _IsTypeExpr(t.Elt)
+	case *ast.MapType:
+		return _IsTypeExpr(t.Key) && _IsTypeExpr(t.Value)
+	case *ast.ChanType:
+		return _IsTypeExpr(t.Value)
+	case *ast.IndexExpr:
+		return _IsQualifiedName(t.X) && _IsTypeExpr(t.Index)
+	case *ast.IndexListExpr:
+		return _IsQualifiedName(t.X) && !slices.ContainsFunc(t.Indices, func(index ast.Expr) (value bool) { return !_IsTypeExpr(index) })
+	case *ast.FuncType:
+		return _IsTypeFieldList(t.Params) && _IsTypeFieldList(t.Results)
+	case *ast.InterfaceType:
+		return _IsTypeFieldList(t.Methods)
+	case *ast.StructType:
+		return _IsTypeFieldList(t.Fields)
+	default:
+		return false
+	}
+}
+
+// _IsQualifiedName reports whether expr names a type: an identifier or a selector chain of identifiers.
+func _IsQualifiedName(expr ast.Expr) (ok bool) {
+	switch t := expr.(type) {
+	case *ast.Ident:
+		return true
+	case *ast.SelectorExpr:
+		return _IsQualifiedName(t.X)
+	default:
+		return false
+	}
+}
+
+// _IsTypeFieldList reports whether every field of fields, which may be nil, has a type; a variadic parameter's element
+// is checked as a type.
+func _IsTypeFieldList(fields *ast.FieldList) (ok bool) {
+	if fields == nil {
+		return true
+	}
+
+	for _, field := range fields.List {
+		fieldType := field.Type
+		if variadic, isVariadic := fieldType.(*ast.Ellipsis); isVariadic {
+			fieldType = variadic.Elt
+		}
+
+		if !_IsTypeExpr(fieldType) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// _IsOptionToken reports whether token is a key=value option: an identifier-like key, then "=". A URL or path that
+// merely contains "=", as in a query string, is not an option.
+func _IsOptionToken(token string) (ok bool) {
+	key, _, found := strings.Cut(token, "=")
+	if !found || key == "" {
+		return false
+	}
+
+	for i, r := range key {
+		if !_IsOptionKeyRune(r, i == 0) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// _IsOptionKeyRune reports whether r may appear in an option key, ^[A-Za-z_][A-Za-z0-9_.-]*, at its first rune or
+// later. Keys are ASCII, so description words in other scripts that contain "=" stay text.
+func _IsOptionKeyRune(r rune, first bool) (ok bool) {
+	switch {
+	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r == '_':
+		return true
+	case first:
+		return false
+	default:
+		return r >= '0' && r <= '9' || r == '.' || r == '-'
+	}
+}
+
 func _RequiredToken(token string) bool {
 	switch strings.ToLower(token) {
 	case "required", "true", "yes":
@@ -3449,33 +4173,94 @@ func _Contains(fields []string, value string) bool {
 	return false
 }
 
-func _TakeFirstField(s string) (string, string) {
-	fields := _SplitDirectiveFields(s)
-	if len(fields) == 0 {
-		return "", ""
+// _TakeFirstField returns the first non-empty field of s, unquoted, and the rest of s after that field's closing
+// quote, as written.
+func _TakeFirstField(s string) (first string, rest string) {
+	tokens, _ := _SplitDirectiveTokens(s)
+	for _, token := range tokens {
+		if token._Text != "" {
+			return token._Text, strings.TrimSpace(s[token._End:])
+		}
 	}
 
-	first := fields[0]
-	idx := strings.Index(s, first)
-	if idx < 0 {
-		return first, ""
-	}
-
-	return first, strings.TrimSpace(s[idx+len(first):])
+	return "", ""
 }
 
-func _SplitDirectiveFields(s string) []string {
-	var fields []string
+func _SplitDirectiveFields(s string) (fields []string) {
+	fields, _, _ = _SplitDirectiveFieldsWithQuotes(s)
+
+	return fields
+}
+
+// _SplitDirectiveFieldsWithQuotes splits like _SplitDirectiveFields and reports, per field, whether it started with
+// a quote, so a quoted description is never mistaken for an option. An empty quoted field adds nothing to free text,
+// so it is dropped here; only slot checks see it.
+func _SplitDirectiveFieldsWithQuotes(s string) (fields []string, quoted []bool, open bool) {
+	tokens, open := _SplitDirectiveTokens(s)
+	for _, token := range tokens {
+		if token._Text != "" {
+			fields = append(fields, token._Text)
+			quoted = append(quoted, token._Quoted)
+		}
+	}
+
+	return fields, quoted, open
+}
+
+// _DirectiveToken is one field of a directive payload: its unquoted text, whether it started with a quote, and the
+// byte offset in the payload just past it, closing quote included.
+type _DirectiveToken struct {
+	_Text   string
+	_Quoted bool
+	_End    int
+}
+
+// _SplitDirectiveTokens splits s into tokens, keeping an empty quoted token in its position. A double quote right
+// after an option's key= keeps the quoted value, quotes included, in one token, so key="a b" survives its spaces and
+// still decodes as the JSON string it was before. open reports an unclosed quoted or JSON option value
+// (key="..., key={..., key=[...); an unbalanced quote or bracket in description words is literal text. The current
+// token's key shape is tracked as runes arrive, so splitting stays linear.
+func _SplitDirectiveTokens(s string) (tokens []_DirectiveToken, open bool) {
 	var b strings.Builder
+	startedQuoted := false
 	quote := rune(0)
 	escaped := false
 	jsonDepth := 0
 	jsonString := false
 	jsonEscaped := false
+	jsonInOption := false
+	valueString := false
+	equals, keyLen, keyIdent, last := 0, 0, true, rune(0)
+	write := func(r rune) {
+		b.WriteRune(r)
+		switch {
+		case r == '=':
+			equals++
+		case equals == 0:
+			keyIdent = keyIdent && _IsOptionKeyRune(r, keyLen == 0)
+			keyLen++
+		}
 
-	for _, r := range s {
+		last = r
+	}
+
+	for offset, r := range s {
+		if valueString {
+			write(r)
+			switch {
+			case jsonEscaped:
+				jsonEscaped = false
+			case r == '\\':
+				jsonEscaped = true
+			case r == '"':
+				valueString = false
+			}
+
+			continue
+		}
+
 		if jsonDepth > 0 {
-			b.WriteRune(r)
+			write(r)
 			if jsonEscaped {
 				jsonEscaped = false
 
@@ -3506,7 +4291,7 @@ func _SplitDirectiveFields(s string) []string {
 		}
 
 		if escaped {
-			b.WriteRune(r)
+			write(r)
 			escaped = false
 
 			continue
@@ -3525,34 +4310,44 @@ func _SplitDirectiveFields(s string) []string {
 				continue
 			}
 
-			b.WriteRune(r)
+			write(r)
 
 			continue
 		}
 
+		optionValueStart := equals == 1 && last == '=' && keyLen > 0 && keyIdent
 		switch r {
 		case '\'', '"':
-			if b.Len() == 0 {
+			switch {
+			case b.Len() == 0:
 				quote = r
-			} else {
-				b.WriteRune(r)
+				startedQuoted = true
+			case r == '"' && optionValueStart:
+				valueString = true
+				write(r)
+			default:
+				write(r)
 			}
 		case '{', '[':
 			jsonDepth = 1
-			b.WriteRune(r)
+			jsonInOption = optionValueStart
+			write(r)
 		case ' ', '\t', '\n', '\r':
-			if b.Len() > 0 {
-				fields = append(fields, b.String())
+			if b.Len() > 0 || startedQuoted {
+				tokens = append(tokens, _DirectiveToken{_Text: b.String(), _Quoted: startedQuoted, _End: offset})
 				b.Reset()
 			}
+
+			startedQuoted = false
+			equals, keyLen, keyIdent, last = 0, 0, true, 0
 		default:
-			b.WriteRune(r)
+			write(r)
 		}
 	}
 
-	if b.Len() > 0 {
-		fields = append(fields, b.String())
+	if b.Len() > 0 || startedQuoted {
+		tokens = append(tokens, _DirectiveToken{_Text: b.String(), _Quoted: startedQuoted, _End: len(s)})
 	}
 
-	return fields
+	return tokens, valueString || jsonDepth > 0 && jsonInOption
 }

@@ -6,8 +6,11 @@ package channel
 // Original files have been archived under channel/_archive_tests/ as *.go.bak to avoid duplicate execution.
 
 import (
+	"errors"
 	"fmt"
 	"net"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	kklogger "github.com/yetiz-org/goth-kklogger"
 )
 
 // ===== From pipeline_additional_test.go =====
@@ -1003,4 +1007,183 @@ func TestDefaultPipeline_ClearHandlesRemovalCallbacks(t *testing.T) {
 	pipeline.AddLast("replacement", NewRWHandler(func(ctx HandlerContext, obj any) { reads++ }, nil))
 	ch.FireRead(nil)
 	assert.Equal(t, 1, reads)
+}
+
+type _PanicOutboundHandler struct {
+	DefaultHandler
+}
+
+func (h *_PanicOutboundHandler) Write(ctx HandlerContext, obj any, future Future) {
+	panic("outbound boom")
+}
+
+func (h *_PanicOutboundHandler) Close(ctx HandlerContext, future Future) {
+	panic("outbound boom")
+}
+
+// A handler that panics on an outbound operation fails that operation's Future, as Netty fails the promise,
+// instead of returning nil or leaving it unsettled.
+func TestDefaultPipeline_OutboundPanicFailsFuture(t *testing.T) {
+	for _, passThrough := range []bool{false, true} {
+		ch := &DefaultChannel{}
+		ch.init(ch)
+		ch.Pipeline().AddLast("PANIC", &_PanicOutboundHandler{})
+		if passThrough {
+			ch.Pipeline().AddLast("PASS", &DefaultHandler{})
+		}
+
+		for name, future := range map[string]Future{"write": ch.Write("x"), "close": ch.Close()} {
+			require.NotNil(t, future, "%s pass-through=%v", name, passThrough)
+			requireDoneFuture(t, future)
+			assert.ErrorContains(t, future.Error(), "outbound handler panicked with string", "%s pass-through=%v", name, passThrough)
+			assert.NotContains(t, future.Error().Error(), "outbound boom", "%s pass-through=%v", name, passThrough)
+		}
+	}
+}
+
+// _ErrorLogCapture is a kklogger hook that passes each error line to a channel, dropping lines when it is full.
+type _ErrorLogCapture struct {
+	_Lines chan string
+}
+
+func (h *_ErrorLogCapture) Trace(args ...any) {}
+
+func (h *_ErrorLogCapture) Debug(args ...any) {}
+
+func (h *_ErrorLogCapture) Info(args ...any) {}
+
+func (h *_ErrorLogCapture) Warn(args ...any) {}
+
+func (h *_ErrorLogCapture) Error(args ...any) {
+	select {
+	case h._Lines <- fmt.Sprint(args...):
+	default:
+	}
+}
+
+// An error that reaches the head handler is logged by its type, so input carried in its message stays out of the log.
+func TestHeadHandlerLogsErrorTypeWithoutMessage(t *testing.T) {
+	capture := &_ErrorLogCapture{_Lines: make(chan string, 64)}
+	kklogger.SetLoggerHooks([]kklogger.LoggerHook{capture})
+	t.Cleanup(func() { kklogger.SetLoggerHooks(nil) })
+	secret := "token=" + strconv.FormatInt(time.Now().UnixNano(), 36)
+
+	(&headHandler{}).ErrorCaught(nil, errors.New(secret))
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case line := <-capture._Lines:
+			if !strings.Contains(line, "HeadHandler.ErrorCaught") {
+				continue
+			}
+
+			assert.NotContains(t, line, secret)
+			assert.Contains(t, line, "*errors.errorString")
+			return
+		case <-deadline:
+			t.Fatal("the head handler logged nothing")
+		}
+	}
+}
+
+// _ExplodingError is a panic value whose Error method panics again, as a typed nil error can.
+type _ExplodingError struct {
+	_Reason *string
+}
+
+func (e *_ExplodingError) Error() (message string) {
+	return *e._Reason
+}
+
+// _ExplodingStringer is a panic value whose String method panics again.
+type _ExplodingStringer struct {
+	_Reason *string
+}
+
+func (s *_ExplodingStringer) String() (text string) {
+	return *s._Reason
+}
+
+// _ExplodingOutboundHandler panics with _Value on a "boom" write after the step _Mode names, completes every other
+// write itself, and records the errors ErrorCaught receives.
+type _ExplodingOutboundHandler struct {
+	DefaultHandler
+	_Mode   string
+	_Value  any
+	_Caught []string
+}
+
+func (h *_ExplodingOutboundHandler) Write(ctx HandlerContext, obj any, future Future) {
+	if obj != "boom" {
+		future.Completable().Complete(obj)
+		return
+	}
+
+	switch h._Mode {
+	case "forwarded":
+		ctx.Write(obj, future)
+	case "completed":
+		future.Completable().Complete(obj)
+	}
+
+	panic(h._Value)
+}
+
+func (h *_ExplodingOutboundHandler) ErrorCaught(ctx HandlerContext, err error) {
+	h._Caught = append(h._Caught, err.Error())
+}
+
+// An outbound panic settles a pending Future without formatting the panic value, before or after the handler
+// forwarded it, and keeps a Future the handler already completed: a value whose Error or String panics again does not
+// escape, input in a panic stays out of the error, the ErrorCaught notice and the log, and the next write still works.
+func TestDefaultPipeline_OutboundPanicSettlesWithoutFormattingValue(t *testing.T) {
+	capture := &_ErrorLogCapture{_Lines: make(chan string, 256)}
+	kklogger.SetLoggerHooks([]kklogger.LoggerHook{capture})
+	t.Cleanup(func() { kklogger.SetLoggerHooks(nil) })
+	secret := "token=" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	values := map[string]any{"error that panics": (*_ExplodingError)(nil), "stringer that panics": (*_ExplodingStringer)(nil), "string with input": secret}
+
+	panics := 0
+	for name, value := range values {
+		for _, mode := range []string{"direct", "forwarded", "completed"} {
+			ch := &DefaultChannel{}
+			ch.init(ch)
+			handler := &_ExplodingOutboundHandler{_Mode: mode, _Value: value}
+			ch.Pipeline().AddLast("EXPLODE", handler)
+
+			var future Future
+			require.NotPanics(t, func() { future = ch.Write("boom") }, "%s %s", name, mode)
+			panics++
+			requireDoneFuture(t, future)
+			switch mode {
+			case "direct":
+				assert.ErrorContains(t, future.Error(), "outbound handler panicked with", "%s %s", name, mode)
+			case "completed":
+				assert.True(t, future.IsSuccess(), "%s %s: a completed future was overwritten", name, mode)
+			}
+
+			if future.Error() != nil {
+				assert.NotContains(t, future.Error().Error(), secret, "%s %s", name, mode)
+			}
+
+			require.Len(t, handler._Caught, 1, "%s %s", name, mode)
+			assert.NotContains(t, handler._Caught[0], secret, "%s %s", name, mode)
+			next := ch.Write("ok")
+			requireDoneFuture(t, next)
+			assert.NoError(t, next.Error(), "%s %s", name, mode)
+		}
+	}
+
+	deadline := time.After(2 * time.Second)
+	for logged := 0; logged < panics; {
+		select {
+		case line := <-capture._Lines:
+			assert.NotContains(t, line, secret)
+			if strings.Contains(line, "HandlerContext.ErrorCaught") {
+				logged++
+			}
+		case <-deadline:
+			t.Fatalf("logged %d of %d outbound panics", logged, panics)
+		}
+	}
 }

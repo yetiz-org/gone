@@ -19,7 +19,13 @@ jobs:
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: go.mod
+      - name: Lint
+        run: |
+          unformatted="$(gofmt -l .)"
+          test -z "$unformatted" || { echo "$unformatted"; exit 1; }
+          go mod tidy -diff
+          go vet ./...
       - name: Test
-        run: go test -count=1 ./...
+        run: go test -count=1 -race ./...
       - name: Build
         run: go build ./...

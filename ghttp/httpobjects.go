@@ -73,8 +73,13 @@ func WrapRequest(ch channel.Channel, req *ghttp.Request) (request *Request) {
 
 	request.remoteAddrs = []string{req.RemoteAddr}
 	request.forwarded = TrustForwardedFor != nil && TrustForwardedFor(request.RemoteIP())
-	xForwardFor := request.Header().Get(httpheadername.XForwardedFor)
-	if xForwardFor == "" || !request.forwarded {
+	if !request.forwarded {
+		return request
+	}
+
+	// Separate header lines form one list in order (RFC 9110 5.3); a proxy may append its own line.
+	xForwardFor := strings.Join(request.Header().Values(httpheadername.XForwardedFor), ",")
+	if xForwardFor == "" {
 		return request
 	}
 
@@ -515,12 +520,17 @@ func (r *Response) Body() buf.ByteBuf {
 }
 
 func (r *Response) SetBody(body buf.ByteBuf) {
+	// The writers and DefaultStatusResponse read the body unchecked.
+	if body == nil {
+		body = buf.EmptyByteBuf()
+	}
+
 	if r.bodyLimit > 0 {
 		if r.bodyErr != nil {
 			return
 		}
 
-		if body != nil && int64(body.ReadableBytes()) > r.bodyLimit {
+		if int64(body.ReadableBytes()) > r.bodyLimit {
 			r.bodyErr = ErrResponseBodyTooLarge
 			r.body = buf.EmptyByteBuf()
 			return

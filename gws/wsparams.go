@@ -2,6 +2,7 @@ package gws
 
 import "github.com/yetiz-org/gone/channel"
 
+// ParamCheckOrigin is a child parameter: false lets a WebSocket upgrade accept any Origin (default: true).
 var ParamCheckOrigin channel.ParamKey = "check_origin"
 
 // ParamWSReadLimit limits each incoming WebSocket message in bytes (default: DefaultWSReadLimit).

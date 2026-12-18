@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -123,4 +124,60 @@ func TestServerTypedNilOutput(t *testing.T) {
 	result = _Call(t, server, "nil_any", map[string]any{})
 	require.False(t, result.IsError)
 	require.JSONEq(t, `null`, string(result.StructuredContent), "a dynamic nil pointer stays null")
+}
+
+// A panicking callback fails its call with internal_error and leaves the server, and its call budget, serving.
+func TestServerToolPanicIsInternalError(t *testing.T) {
+	task := &_BudgetOutputTask{_Value: map[string]any{}}
+	task._Tool = NewTool[struct{}, any](&mcp.Tool{Name: "boom"}, WithOutputAdjuster(func(ctx context.Context, input struct{}, output any) (adjusted any, rtErr error) {
+		panic("adjuster boom")
+	}))
+	server := _BindServer(Options{MaxConcurrentCalls: 1}, ghttp.NewSimpleRoute().SetEndpoint("/boom", task))
+	for range 2 {
+		result := _Call(t, server, "boom", map[string]any{})
+		require.True(t, result.IsError)
+		require.JSONEq(t, `{"error":{"category":"internal_error"}}`, _Payload(t, result))
+	}
+}
+
+// _PanickingError is a panic value whose Error method panics again, as a typed nil error can.
+type _PanickingError struct {
+	_Reason *string
+}
+
+func (e *_PanickingError) Error() (message string) {
+	return *e._Reason
+}
+
+// Recovering a panic value that panics when formatted still answers internal_error and releases the call budget.
+func TestServerToolPanicValueThatPanicsWhenFormatted(t *testing.T) {
+	boom := &_BudgetOutputTask{_Value: map[string]any{}}
+	boom._Tool = NewTool[struct{}, any](&mcp.Tool{Name: "boom"}, WithOutputAdjuster(func(ctx context.Context, input struct{}, output any) (adjusted any, rtErr error) {
+		panic((*_PanickingError)(nil))
+	}))
+	ok := &_BudgetOutputTask{_Value: map[string]any{"name": "x"}}
+	ok._Tool = NewTool[struct{}, any](&mcp.Tool{Name: "ok"})
+	server := _BindServer(Options{MaxConcurrentCalls: 1}, ghttp.NewSimpleRoute().SetEndpoint("/boom", boom).SetEndpoint("/ok", ok))
+
+	result := _Call(t, server, "boom", map[string]any{})
+	require.True(t, result.IsError)
+	require.JSONEq(t, `{"error":{"category":"internal_error"}}`, _Payload(t, result))
+	result = _Call(t, server, "ok", map[string]any{})
+	require.False(t, result.IsError, _Payload(t, result))
+	require.JSONEq(t, `{"name":"x"}`, _Payload(t, result))
+}
+
+// The REST response decodes with the encoding/json v1 semantics ghttp encodes it with.
+func TestServerDecodesResponseWithV1Semantics(t *testing.T) {
+	type _Output struct {
+		Elapsed time.Duration `json:"elapsed"`
+		Name    string        `json:"name"`
+	}
+
+	task := &_BudgetOutputTask{_Value: map[string]any{"elapsed": int64(5 * time.Second), "Name": "x"}}
+	task._Tool = NewTool[struct{}, _Output](&mcp.Tool{Name: "decode"})
+	server := _BindServer(Options{}, ghttp.NewSimpleRoute().SetEndpoint("/decode", task))
+	result := _Call(t, server, "decode", map[string]any{})
+	require.False(t, result.IsError, _Payload(t, result))
+	require.JSONEq(t, `{"elapsed":5000000000,"name":"x"}`, _Payload(t, result))
 }

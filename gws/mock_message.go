@@ -80,7 +80,7 @@ func (m *MockMessageBuilder) Close(msg []byte, closeCode CloseCode) *CloseMessag
 }
 
 // Ping creates a ping message
-func (m *MockMessageBuilder) Ping(msg []byte, deadline time.Time) *PingMessage {
+func (m *MockMessageBuilder) Ping(msg []byte, deadline *time.Time) (message *PingMessage) {
 	args := m.Called(msg, deadline)
 	if args.Get(0) == nil {
 		return nil
@@ -89,7 +89,7 @@ func (m *MockMessageBuilder) Ping(msg []byte, deadline time.Time) *PingMessage {
 }
 
 // Pong creates a pong message
-func (m *MockMessageBuilder) Pong(msg []byte, deadline time.Time) *PongMessage {
+func (m *MockMessageBuilder) Pong(msg []byte, deadline *time.Time) (message *PongMessage) {
 	args := m.Called(msg, deadline)
 	if args.Get(0) == nil {
 		return nil

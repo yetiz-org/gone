@@ -1,8 +1,10 @@
 package goai
 
 import (
+	"maps"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/yetiz-org/gone/ghttp"
@@ -172,7 +174,7 @@ type emission struct {
 // as a Go method name (which would produce nonsense like an "INDEX"
 // operation or a "Get" handler emitted at bare path despite Index also
 // being present).
-func planEmissions(handler ghttp.HandlerTask) []emission {
+func planEmissions(handler ghttp.HandlerTask) (emissions []emission) {
 	overrides := detectOverrides(handler)
 	canonical := emissionsFromOverrides(overrides)
 
@@ -201,7 +203,7 @@ func planEmissions(handler ghttp.HandlerTask) []emission {
 		covered[em.HTTP] = struct{}{}
 	}
 
-	for httpMethod := range wanted {
+	for _, httpMethod := range slices.Sorted(maps.Keys(wanted)) {
 		if _, ok := covered[httpMethod]; ok {
 			continue
 		}
@@ -248,7 +250,7 @@ func emissionsFromOverrides(overrides map[string]bool) []emission {
 
 	if overrides["Post"] {
 		// Post is treated as bare-path action when no Create exists, otherwise
-		// item-level (rare but possible — e.g. POST /albums/{id}/release).
+		// item-level (rare but possible — e.g. POST /invoices/{id}/void).
 		itemLevel := collectionStyle && overrides["Create"]
 		out = append(out, emission{Go: "Post", HTTP: "POST", ItemLevel: itemLevel})
 	}
@@ -319,8 +321,8 @@ func injectedHasItemID(injected []PathParam, path string) bool {
 
 // itemIDNameFor decides the path-parameter name to use when the walker
 // auto-appends an item-level segment to a collection-style handler path.
-// The default convention is `<last route segment>_id` (e.g. an /albums
-// collection produces /albums/{albums_id}), matching the naming
+// The default convention is `<last route segment>_id` (e.g. an /invoices
+// collection produces /invoices/{invoices_id}), matching the naming
 // convention used by hand-tuned OpenAPI specs that pluralise the
 // collection name. Handlers can override the chosen name by implementing
 // ItemIDProvider on the handler value; an empty return value falls back

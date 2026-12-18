@@ -21,9 +21,10 @@ func NewServer(handler channel.Handler) *Server {
 }
 
 // Start initializes and starts the UDP server on the specified address
-func (s *Server) Start(localAddr net.Addr) channel.Channel {
+func (s *Server) Start(localAddr net.Addr) (started channel.Channel) {
 	bootstrap := channel.NewServerBootstrap()
 	bootstrap.ChannelType(&gudp.ServerChannel{})
+	bootstrap.SetChildParams(channel.ParamReadBufferSize, _ReadBufferSize)
 	bootstrap.ChildHandler(channel.NewInitializer(func(ch channel.Channel) {
 		ch.Pipeline().AddLast("SIMPLE_CODEC", NewSimpleCodec())
 		ch.Pipeline().AddLast("HANDLER", &serverHandlerAdapter{server: s})

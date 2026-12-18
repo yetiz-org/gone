@@ -59,16 +59,21 @@
 //
 // # OpenAPI 3.0.3 coverage
 //
-// All Object types defined by the OpenAPI 3.0.3 specification are modeled
-// in openapi.go — including License, ServerVariable, ExternalDocumentation,
-// Encoding, Example, Link, Callback, Discriminator, and XML. Specification
-// Extensions ("x-*" fields) are supported on every applicable object via
-// the inline `Extensions map[string]any` field.
+// openapi.go models the OpenAPI 3.0.3 Object types — including License,
+// ServerVariable, ExternalDocumentation, Encoding, Example, Link, Callback,
+// Discriminator, and XML. The Reference Object (`$ref`) is modeled only for
+// Schema, besides PathItem's own `$ref`; parameters, request bodies,
+// responses, headers, examples, links, callbacks, and security schemes are
+// always written by value. Specification Extensions ("x-*" fields) are
+// supported on every applicable object via the inline
+// `Extensions map[string]any` field.
 //
 // # Examples
 //
 // Each subdirectory under `examples/` is a runnable program demonstrating
 // one feature: quickstart, customschema, docstring, full, runtime, merge.
+// `examples/config` holds a sample goai.yaml for RunCLIFromConfig instead of
+// a program.
 //
 // See README.md for the full reference.
 package goai

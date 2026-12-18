@@ -40,12 +40,9 @@ func (a *DispatchAcceptance) GetNodeName(params map[string]any) string {
 	return ""
 }
 
-func (a *DispatchAcceptance) IsIndex(params map[string]any) string {
-	if rtn := params["[gone-http]is_index"]; rtn != nil {
-		return rtn.(string)
-	}
-
-	return ""
+func (a *DispatchAcceptance) IsIndex(params map[string]any) (isIndex bool) {
+	isIndex, _ = params["[gone-http]is_index"].(bool)
+	return isIndex
 }
 
 func (a *DispatchAcceptance) GetID(name string, params map[string]any) string {

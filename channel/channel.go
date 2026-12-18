@@ -111,6 +111,10 @@ type DefaultChannel struct {
 	closeFuture Future
 	aliveMu     sync.RWMutex // Protect concurrent access to alive field
 	addrMu      sync.RWMutex // Protect concurrent access to localAddr field
+	// _InactiveMu serializes activation and teardown: a teardown completes the alive future it read, and a
+	// concurrent inactiveChannel waits for the handlers of the one that won. aliveMu is not held while those
+	// handlers run, so they can still call IsActive.
+	_InactiveMu sync.Mutex
 }
 
 func (c *DefaultChannel) Serial() uint64 {
@@ -228,17 +232,22 @@ func (c *DefaultChannel) setLocalAddr(addr net.Addr) {
 }
 
 func (c *DefaultChannel) activeChannel() {
+	c._InactiveMu.Lock()
 	c.aliveMu.Lock()
 	c.alive = concurrent.NewFuture()
 	c.aliveMu.Unlock()
+	c._InactiveMu.Unlock()
 	c.Pipeline().fireActive()
 	c.Read()
 }
 
 func (c *DefaultChannel) inactiveChannel() (success bool, future concurrent.Future) {
+	c._InactiveMu.Lock()
 	c.aliveMu.Lock()
 	alive := c.alive
 	if alive != nil {
+		c.aliveMu.Unlock()
+		defer c._InactiveMu.Unlock()
 		if alive.Completable().Complete(c) {
 			cu := c
 			rf := alive.Chainable().Then(func(parent concurrent.Future) any {
@@ -256,13 +265,12 @@ func (c *DefaultChannel) inactiveChannel() (success bool, future concurrent.Futu
 				cu.release()
 				return cu
 			})
-			c.aliveMu.Unlock()
 			return true, rf
 		}
-		c.aliveMu.Unlock()
 	} else {
 		c.alive = concurrent.NewFailedFuture(ErrNotActive)
 		c.aliveMu.Unlock()
+		c._InactiveMu.Unlock()
 		c.Pipeline().fireUnregistered()
 	}
 

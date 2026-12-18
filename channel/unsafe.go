@@ -172,11 +172,16 @@ func (u *DefaultUnsafe) Bind(localAddr net.Addr, future Future) {
 	}
 
 	go func(u *DefaultUnsafe, localAddr net.Addr, future Future) {
-		defer u.resetState(&u.bindS)
+		// A Bind that fails on a channel already serving, such as a second Bind, must not tear that channel down.
+		serving := u.channel.IsActive()
 		if err := u.channel.(UnsafeBind).UnsafeBind(localAddr); err != nil {
 			kklogger.ErrorJ("channel:DefaultUnsafe.Bind#bind!bind_error", fmt.Sprintf("channel_id: %s, error: %s", u.channel.ID(), err.Error()))
-			u.channel.inactiveChannel()
-			future.(*DefaultFuture).channel = nil
+			if !serving {
+				u.channel.inactiveChannel()
+			}
+
+			// Release the operation before notifying, so a listener of the future can Bind again.
+			u.resetState(&u.bindS)
 			u.futureFail(future, err)
 		} else {
 			u.channel.activeChannel()
@@ -220,6 +225,7 @@ func (u *DefaultUnsafe) Bind(localAddr net.Addr, future Future) {
 				}()
 			}
 
+			u.resetState(&u.bindS)
 			u.futureSuccess(future)
 		}
 	}(u, localAddr, future)
@@ -289,7 +295,6 @@ func (u *DefaultUnsafe) Connect(localAddr net.Addr, remoteAddr net.Addr, future 
 		if err := channel.UnsafeConnect(localAddr, remoteAddr); err != nil {
 			kklogger.WarnJ("channel:DefaultUnsafe.Connect#connect!connect_error", fmt.Sprintf("channel_id: %s, error: %s", u.channel.ID(), err.Error()))
 			u.channel.inactiveChannel()
-			future.(*DefaultFuture).channel = nil
 			u.futureFail(future, err)
 		} else {
 			u.channel.activeChannel()

@@ -27,9 +27,9 @@ type BraceSyntaxHandler struct {
 
 func (h *BraceSyntaxHandler) Get(ctx channel.HandlerContext, req *ghttp.Request, resp *ghttp.Response, params map[string]any) ghttp.ErrorResponse {
 	result := map[string]string{
-		"org_id":   h.GetID("org_id", params),
-		"album_id": h.GetID("album_id", params),
-		"song_id":  h.GetID("song_id", params),
+		"org_id":     h.GetID("org_id", params),
+		"invoice_id": h.GetID("invoice_id", params),
+		"item_id":    h.GetID("item_id", params),
 	}
 	resp.JsonResponse(result)
 	return nil
@@ -129,9 +129,9 @@ func (h *VerifyGetIDHandler) Get(ctx channel.HandlerContext, req *ghttp.Request,
 
 	// Use GetID to retrieve values
 	getIDResults := map[string]string{
-		"org_id":   h.GetID("org_id", params),
-		"album_id": h.GetID("album_id", params),
-		"song_id":  h.GetID("song_id", params),
+		"org_id":     h.GetID("org_id", params),
+		"invoice_id": h.GetID("invoice_id", params),
+		"item_id":    h.GetID("item_id", params),
 	}
 
 	// Return both for verification
@@ -151,7 +151,7 @@ func NewGetIDTestRoute() ghttp.Route {
 	route := ghttp.NewSimpleRoute()
 
 	// Brace syntax: {param}
-	route.SetEndpoint("/api/v1/organizations/{org_id}/albums/{album_id}/songs/{song_id}", &BraceSyntaxHandler{})
+	route.SetEndpoint("/api/v1/organizations/{org_id}/invoices/{invoice_id}/items/{item_id}", &BraceSyntaxHandler{})
 
 	// Colon syntax: :param
 	route.SetEndpoint("/api/v1/users/:user_id/posts/:post_id", &ColonSyntaxHandler{})
@@ -173,7 +173,7 @@ func NewGetIDTestRoute() ghttp.Route {
 	route.SetEndpoint("/debug3", &DebugParamsHandler{})
 
 	// Verification endpoint for GetID with brace syntax
-	route.SetEndpoint("/verify/orgs/{org_id}/albums/{album_id}/songs/{song_id}", &VerifyGetIDHandler{})
+	route.SetEndpoint("/verify/orgs/{org_id}/invoices/{invoice_id}/items/{item_id}", &VerifyGetIDHandler{})
 
 	return route
 }
@@ -234,30 +234,30 @@ func TestGetID_BraceSyntax_Integration(t *testing.T) {
 	baseURL, client := startGetIDTestServer(t)
 
 	t.Run("BraceSyntax_AllParams", func(t *testing.T) {
-		result, err := getJSON(t, client, baseURL+"/api/v1/organizations/org-123/albums/album-456/songs/song-789")
+		result, err := getJSON(t, client, baseURL+"/api/v1/organizations/org-123/invoices/invoice-456/items/item-789")
 		require.NoError(t, err)
 
 		assert.Equal(t, "org-123", result["org_id"])
-		assert.Equal(t, "album-456", result["album_id"])
-		assert.Equal(t, "song-789", result["song_id"])
+		assert.Equal(t, "invoice-456", result["invoice_id"])
+		assert.Equal(t, "item-789", result["item_id"])
 	})
 
 	t.Run("BraceSyntax_UUIDValues", func(t *testing.T) {
-		result, err := getJSON(t, client, baseURL+"/api/v1/organizations/550e8400-e29b-41d4-a716-446655440000/albums/6ba7b810-9dad-11d1-80b4-00c04fd430c8/songs/f47ac10b-58cc-4372-a567-0e02b2c3d479")
+		result, err := getJSON(t, client, baseURL+"/api/v1/organizations/550e8400-e29b-41d4-a716-446655440000/invoices/6ba7b810-9dad-11d1-80b4-00c04fd430c8/items/f47ac10b-58cc-4372-a567-0e02b2c3d479")
 		require.NoError(t, err)
 
 		assert.Equal(t, "550e8400-e29b-41d4-a716-446655440000", result["org_id"])
-		assert.Equal(t, "6ba7b810-9dad-11d1-80b4-00c04fd430c8", result["album_id"])
-		assert.Equal(t, "f47ac10b-58cc-4372-a567-0e02b2c3d479", result["song_id"])
+		assert.Equal(t, "6ba7b810-9dad-11d1-80b4-00c04fd430c8", result["invoice_id"])
+		assert.Equal(t, "f47ac10b-58cc-4372-a567-0e02b2c3d479", result["item_id"])
 	})
 
 	t.Run("BraceSyntax_NumericValues", func(t *testing.T) {
-		result, err := getJSON(t, client, baseURL+"/api/v1/organizations/12345/albums/67890/songs/11111")
+		result, err := getJSON(t, client, baseURL+"/api/v1/organizations/12345/invoices/67890/items/11111")
 		require.NoError(t, err)
 
 		assert.Equal(t, "12345", result["org_id"])
-		assert.Equal(t, "67890", result["album_id"])
-		assert.Equal(t, "11111", result["song_id"])
+		assert.Equal(t, "67890", result["invoice_id"])
+		assert.Equal(t, "11111", result["item_id"])
 	})
 
 }
@@ -421,7 +421,7 @@ func TestGetID_ConcurrentRequests_Integration(t *testing.T) {
 		var workers sync.WaitGroup
 		for i := range 20 {
 			workers.Go(func() {
-				url := fmt.Sprintf(baseURL+"/api/v1/organizations/org-%d/albums/album-%d/songs/song-%d", i, i*2, i*3)
+				url := fmt.Sprintf(baseURL+"/api/v1/organizations/org-%d/invoices/invoice-%d/items/item-%d", i, i*2, i*3)
 				result, err := getJSON(t, client, url)
 				responses <- response{index: i, result: result, err: err}
 			})
@@ -433,8 +433,8 @@ func TestGetID_ConcurrentRequests_Integration(t *testing.T) {
 				continue
 			}
 			assert.Equal(t, fmt.Sprintf("org-%d", response.index), response.result["org_id"])
-			assert.Equal(t, fmt.Sprintf("album-%d", response.index*2), response.result["album_id"])
-			assert.Equal(t, fmt.Sprintf("song-%d", response.index*3), response.result["song_id"])
+			assert.Equal(t, fmt.Sprintf("invoice-%d", response.index*2), response.result["invoice_id"])
+			assert.Equal(t, fmt.Sprintf("item-%d", response.index*3), response.result["item_id"])
 		}
 	})
 
@@ -469,7 +469,7 @@ func TestGetID_VerifyPrefixKeyExists_Integration(t *testing.T) {
 	baseURL, client := startGetIDTestServer(t)
 
 	t.Run("BraceSyntax_PrefixKeyExists_And_GetID_Works", func(t *testing.T) {
-		result, err := getJSON(t, client, baseURL+"/verify/orgs/org-123/albums/album-456/songs/song-789")
+		result, err := getJSON(t, client, baseURL+"/verify/orgs/org-123/invoices/invoice-456/items/item-789")
 		require.NoError(t, err)
 
 		// Verify raw_params contains p: prefixed keys
@@ -480,8 +480,8 @@ func TestGetID_VerifyPrefixKeyExists_Integration(t *testing.T) {
 
 		// CRITICAL: Verify p: prefix keys exist in raw params
 		assert.Equal(t, "org-123", rawParams["[gone-http]p:org_id"], "p:org_id key must exist in raw params")
-		assert.Equal(t, "album-456", rawParams["[gone-http]p:album_id"], "p:album_id key must exist in raw params")
-		assert.Equal(t, "song-789", rawParams["[gone-http]p:song_id"], "p:song_id key must exist in raw params")
+		assert.Equal(t, "invoice-456", rawParams["[gone-http]p:invoice_id"], "p:invoice_id key must exist in raw params")
+		assert.Equal(t, "item-789", rawParams["[gone-http]p:item_id"], "p:item_id key must exist in raw params")
 
 		// Verify GetID correctly retrieves values from p: prefixed keys
 		getIDResults, ok := result["getid_results"].(map[string]any)
@@ -490,12 +490,12 @@ func TestGetID_VerifyPrefixKeyExists_Integration(t *testing.T) {
 		}
 
 		assert.Equal(t, "org-123", getIDResults["org_id"], "GetID must retrieve org_id from p: prefixed key")
-		assert.Equal(t, "album-456", getIDResults["album_id"], "GetID must retrieve album_id from p: prefixed key")
-		assert.Equal(t, "song-789", getIDResults["song_id"], "GetID must retrieve song_id from p: prefixed key")
+		assert.Equal(t, "invoice-456", getIDResults["invoice_id"], "GetID must retrieve invoice_id from p: prefixed key")
+		assert.Equal(t, "item-789", getIDResults["item_id"], "GetID must retrieve item_id from p: prefixed key")
 	})
 
 	t.Run("BraceSyntax_UUIDValues_PrefixVerification", func(t *testing.T) {
-		result, err := getJSON(t, client, baseURL+"/verify/orgs/550e8400-e29b-41d4-a716-446655440000/albums/6ba7b810-9dad-11d1-80b4-00c04fd430c8/songs/f47ac10b-58cc-4372-a567-0e02b2c3d479")
+		result, err := getJSON(t, client, baseURL+"/verify/orgs/550e8400-e29b-41d4-a716-446655440000/invoices/6ba7b810-9dad-11d1-80b4-00c04fd430c8/items/f47ac10b-58cc-4372-a567-0e02b2c3d479")
 		require.NoError(t, err)
 
 		rawParams := result["raw_params"].(map[string]any)
@@ -503,13 +503,13 @@ func TestGetID_VerifyPrefixKeyExists_Integration(t *testing.T) {
 
 		// Verify p: prefix keys exist
 		assert.Equal(t, "550e8400-e29b-41d4-a716-446655440000", rawParams["[gone-http]p:org_id"])
-		assert.Equal(t, "6ba7b810-9dad-11d1-80b4-00c04fd430c8", rawParams["[gone-http]p:album_id"])
-		assert.Equal(t, "f47ac10b-58cc-4372-a567-0e02b2c3d479", rawParams["[gone-http]p:song_id"])
+		assert.Equal(t, "6ba7b810-9dad-11d1-80b4-00c04fd430c8", rawParams["[gone-http]p:invoice_id"])
+		assert.Equal(t, "f47ac10b-58cc-4372-a567-0e02b2c3d479", rawParams["[gone-http]p:item_id"])
 
 		// Verify GetID retrieves correctly
 		assert.Equal(t, "550e8400-e29b-41d4-a716-446655440000", getIDResults["org_id"])
-		assert.Equal(t, "6ba7b810-9dad-11d1-80b4-00c04fd430c8", getIDResults["album_id"])
-		assert.Equal(t, "f47ac10b-58cc-4372-a567-0e02b2c3d479", getIDResults["song_id"])
+		assert.Equal(t, "6ba7b810-9dad-11d1-80b4-00c04fd430c8", getIDResults["invoice_id"])
+		assert.Equal(t, "f47ac10b-58cc-4372-a567-0e02b2c3d479", getIDResults["item_id"])
 	})
 
 }

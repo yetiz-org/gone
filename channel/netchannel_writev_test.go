@@ -406,3 +406,32 @@ func TestDefaultNetChannel_ConcurrentLocalAddr(t *testing.T) {
 		})
 	}
 }
+
+// A nonpositive ParamReadBufferSize falls back to the default instead of spinning on empty reads or panicking.
+func TestDefaultNetChannel_NonpositiveReadBufferSizeUsesDefault(t *testing.T) {
+	for _, size := range []int{0, -1} {
+		client, server := net.Pipe()
+		t.Cleanup(func() {
+			_ = client.Close()
+			_ = server.Close()
+		})
+
+		ch := &DefaultNetChannel{}
+		ch.SetParam(ParamReadBufferSize, size)
+		ch.Init()
+		ch.setConn(client)
+		ch.alive = concurrent.NewFuture()
+		done := make(chan error, 1)
+		go func() {
+			_, err := server.Write([]byte("payload"))
+			done <- err
+		}()
+
+		obj, err := ch.UnsafeRead()
+		require.NoError(t, err, "size %d", size)
+		require.NoError(t, <-done)
+		bb, ok := obj.(buf.ByteBuf)
+		require.True(t, ok, "size %d", size)
+		assert.Equal(t, "payload", string(bb.Bytes()), "size %d", size)
+	}
+}

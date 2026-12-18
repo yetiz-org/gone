@@ -2,11 +2,12 @@ package erresponse
 
 import (
 	"github.com/yetiz-org/gone/erresponse/constant"
+	"github.com/yetiz-org/gone/ghttp/httpstatus"
 	kkerror "github.com/yetiz-org/goth-kkerror"
 )
 
 var NotImplemented = Collection.Register(&DefaultErrorResponse{
-	StatusCode:  0,
+	StatusCode:  httpstatus.NotImplemented,
 	Name:        constant.ErrorNotImplemented,
 	Description: "",
 	DefaultKKError: kkerror.DefaultKKError{

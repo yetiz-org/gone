@@ -59,8 +59,9 @@ type ResponseSpec struct {
 	// needed.
 	Example any
 
-	// Examples is the per-name Example map. Mutually compatible with
-	// Example — yaml encoders emit both fields.
+	// Examples is the per-name Example map. OAS 3.0.3 makes it mutually
+	// exclusive with Example, so a non-empty Examples replaces Example in
+	// the emitted media type.
 	Examples map[string]*Example
 
 	// Headers documents response headers attached to this status code.
@@ -150,9 +151,10 @@ func WithTag(tags ...string) Option {
 	return func(s *Spec) { s.tags = append(s.tags, tags...) }
 }
 
-// WithExample attaches an example value for a given media type
-// (e.g. "application/json"). The example value is caller-owned and must
-// not be mutated while generation is running.
+// WithExample attaches a request body example value for a given media type
+// (e.g. "application/json"). Response examples use WithResponse with
+// WithResponseExample. The example value is caller-owned and must not be
+// mutated while generation is running.
 func WithExample(mediaType string, example any) Option {
 	return func(s *Spec) {
 		if s.examples == nil {
@@ -196,9 +198,10 @@ func WithOperationServer(server Server) Option {
 	}
 }
 
-// WithExampleObject attaches a named Example Object under a media type.
-// Use this when you need richer metadata (summary, description,
-// externalValue) than WithExample provides.
+// WithExampleObject attaches a named Example Object under a request body
+// media type. Use this when you need richer metadata (summary, description,
+// externalValue) than WithExample provides; response examples use
+// WithResponse with WithResponseExampleObject.
 func WithExampleObject(mediaType, name string, ex *Example) Option {
 	return func(s *Spec) {
 		if s.multiExamples == nil {
@@ -615,7 +618,7 @@ type ProfileScope interface {
 // ItemIDProvider lets a handler override the path-parameter name the
 // walker uses when auto-appending an item-level segment to a
 // collection-style handler. The default name is `<last route
-// segment>_id` (e.g. /albums → /albums/{albums_id}); implement this
+// segment>_id` (e.g. /invoices → /invoices/{invoices_id}); implement this
 // interface to choose a different name. Returning an empty string falls
 // back to the default.
 type ItemIDProvider interface {

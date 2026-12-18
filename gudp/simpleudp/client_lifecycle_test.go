@@ -2,6 +2,7 @@ package simpleudp
 
 import (
 	"net"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -114,4 +115,117 @@ func TestClientActiveCanUseCurrentChannelAcrossReconnect(t *testing.T) {
 	require.Equal(t, int32(1), reconnects.Load())
 	require.Nil(t, client.Start(nil))
 	require.Nil(t, client.Channel(), "a failed Start must not retain the previous channel")
+}
+
+// A client whose connects keep failing retries in Start's goroutine instead of leaving one blocked goroutine per
+// failed attempt.
+func TestClientFailedConnectRetriesWithoutGoroutineGrowth(t *testing.T) {
+	// A UDP client connects without a handshake, so a non-UDP address is what makes its connect fail.
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
+	base := runtime.NumGoroutine()
+	var attempts, peak atomic.Int32
+	client := NewClient(nil)
+	client.AutoReconnect = func() bool {
+		peak.Store(max(peak.Load(), int32(runtime.NumGoroutine()-base)))
+		return attempts.Add(1) < 50
+	}
+
+	started := make(chan channel.Channel, 1)
+	go func() { started <- client.Start(addr) }()
+	select {
+	case ch := <-started:
+		require.Nil(t, ch)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start did not stop after AutoReconnect returned false")
+	}
+
+	require.Equal(t, int32(50), attempts.Load())
+	require.Less(t, peak.Load(), int32(20), "failed attempts left goroutines blocked")
+}
+
+// A connect that fails before dialing, such as one without an address, fires no Unregistered, so Start returns
+// without asking AutoReconnect.
+func TestClientStartWithoutAddressDoesNotRetry(t *testing.T) {
+	var calls atomic.Int32
+	client := NewClient(nil)
+	client.AutoReconnect = func() bool {
+		calls.Add(1)
+		return true
+	}
+	t.Cleanup(func() { client.Disconnect() })
+
+	started := make(chan channel.Channel, 1)
+	go func() { started <- client.Start(nil) }()
+	select {
+	case ch := <-started:
+		require.Nil(t, ch)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start retried a connect that never dialed")
+	}
+
+	require.Zero(t, calls.Load())
+}
+
+// AutoReconnect runs in the pipeline as before the retry loop: its panic stays there and its Disconnect stops retries.
+func TestClientAutoReconnectPanicAndDisconnectStopRetries(t *testing.T) {
+	// A UDP client connects without a handshake, so a non-UDP address is what makes its connect fail.
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
+	for name, reconnect := range map[string]func(*Client) bool{
+		"panic":      func(*Client) bool { panic("reconnect failed") },
+		"disconnect": func(client *Client) bool { client.Disconnect(); return true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			client := NewClient(nil)
+			client.AutoReconnect = func() bool {
+				calls.Add(1)
+				return reconnect(client)
+			}
+			t.Cleanup(func() { client.Disconnect() })
+
+			started := make(chan channel.Channel, 1)
+			go func() { started <- client.Start(addr) }()
+			select {
+			case ch := <-started:
+				require.Nil(t, ch)
+			case <-time.After(2 * time.Second):
+				t.Fatal("Start kept retrying")
+			}
+
+			require.Equal(t, int32(1), calls.Load())
+		})
+	}
+}
+
+// An AutoReconnect that disconnects the client stops the reconnect of a channel that was active, so no new connection
+// replaces the one the client was told to drop.
+func TestClientDisconnectInAutoReconnectAfterActiveDoesNotRedial(t *testing.T) {
+	listener, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	t.Cleanup(func() { listener.Close() })
+	addr := listener.LocalAddr()
+	var actives, calls atomic.Int32
+	client := NewClient(&reentrantActiveHandler{active: func(channel.HandlerContext) { actives.Add(1) }})
+	client.AutoReconnect = func() bool {
+		calls.Add(1)
+		client.Disconnect()
+		return true
+	}
+	t.Cleanup(func() { client.Disconnect() })
+
+	ch := client.Start(addr)
+	require.NotNil(t, ch)
+	ch.Disconnect()
+	select {
+	case <-ch.CloseFuture().Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("the channel did not close")
+	}
+
+	// The close handlers, reconnect included, finish before the CloseFuture completes.
+	require.Equal(t, int32(1), calls.Load())
+	require.Equal(t, int32(1), actives.Load(), "the client connected again after AutoReconnect disconnected it")
+	if current := client.Channel(); current != nil {
+		require.False(t, current.IsActive())
+	}
 }

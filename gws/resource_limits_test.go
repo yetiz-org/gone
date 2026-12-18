@@ -1,6 +1,7 @@
 package gws
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -313,5 +314,28 @@ func TestWebSocketAssemblyDeadlineInterruptsBlockedControlHandler(t *testing.T) 
 		require.ErrorIs(t, err, io.EOF)
 	case <-time.After(300 * time.Millisecond):
 		t.Fatal("assembly remained open inside control callback")
+	}
+}
+
+// A peer's close frame is answered with a close frame carrying its code (RFC 6455 5.5.1), not a dropped connection.
+func TestWebSocketAnswersPeerClose(t *testing.T) {
+	answered := make(chan error, 1)
+	resourceWebSocketClient(t, nil, func(conn *websocket.Conn, done <-chan struct{}) {
+		if err := conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "bye"), time.Now().Add(time.Second)); err != nil {
+			answered <- err
+			return
+		}
+
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _, err := conn.ReadMessage()
+		answered <- err
+	})
+	select {
+	case err := <-answered:
+		closeErr, ok := errors.AsType[*websocket.CloseError](err)
+		require.True(t, ok, "peer read: %v", err)
+		require.Equal(t, websocket.CloseNormalClosure, closeErr.Code)
+	case <-time.After(3 * time.Second):
+		t.Fatal("peer saw no answer to its close frame")
 	}
 }

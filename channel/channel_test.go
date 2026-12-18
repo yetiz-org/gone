@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	concurrent "github.com/yetiz-org/goth-concurrent"
 )
 
 // MockAddr implements net.Addr for testing
@@ -486,4 +487,178 @@ func TestChannelParentRelationship(t *testing.T) {
 	if time.Now().After(deadline) {
 		t.Fatal("Test exceeded timeout")
 	}
+}
+
+type _InactiveProbeChild struct {
+	DefaultChannel
+}
+
+func (c *_InactiveProbeChild) Init() (channel Channel) {
+	return c
+}
+
+func (c *_InactiveProbeChild) UnsafeIsAutoRead() (autoRead bool) {
+	return false
+}
+
+type _InactiveStateHandler struct {
+	DefaultHandler
+	_States chan [2]bool
+}
+
+func (h *_InactiveStateHandler) Inactive(ctx HandlerContext) {
+	h._States <- [2]bool{ctx.Channel().IsActive(), ctx.Channel().Parent().IsActive()}
+	ctx.FireInactive()
+}
+
+// Inactive handlers run while the channel and its server close; they must be able to ask either for its state.
+func TestDefaultChannel_InactiveHandlerCanQueryActiveState(t *testing.T) {
+	server := &DefaultServerChannel{}
+	server.init(server)
+	server.activeChannel()
+	child := &_InactiveProbeChild{}
+	server.DeriveChildChannel(child, server)
+	handler := &_InactiveStateHandler{_States: make(chan [2]bool, 1)}
+	child.Pipeline().AddLast("STATE", handler)
+	child.activeChannel()
+
+	go server.inactiveChannel()
+	select {
+	case states := <-handler._States:
+		assert.Equal(t, [2]bool{false, false}, states)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Inactive handler blocked on IsActive")
+	}
+
+	requireDoneFuture(t, child.CloseFuture())
+}
+
+type _CloseOrderChannel struct {
+	DefaultChannel
+}
+
+func (c *_CloseOrderChannel) UnsafeIsAutoRead() (autoRead bool) {
+	return false
+}
+
+func (c *_CloseOrderChannel) UnsafeClose() (rtErr error) {
+	return nil
+}
+
+type _GatedInactiveHandler struct {
+	DefaultHandler
+	_Entered chan struct{}
+	_Release chan struct{}
+	_States  chan bool // when set, receives IsActive as seen after the gate opens
+}
+
+func (h *_GatedInactiveHandler) Inactive(ctx HandlerContext) {
+	close(h._Entered)
+	<-h._Release
+	if h._States != nil {
+		h._States <- ctx.Channel().IsActive()
+	}
+
+	ctx.FireInactive()
+}
+
+// A Close racing a teardown already in progress settles only after that teardown's handlers have run.
+func TestDefaultChannel_CloseWaitsForConcurrentTeardown(t *testing.T) {
+	ch := &_CloseOrderChannel{}
+	ch.init(ch)
+	handler := &_GatedInactiveHandler{_Entered: make(chan struct{}), _Release: make(chan struct{})}
+	ch.Pipeline().AddLast("GATE", handler)
+	ch.activeChannel()
+
+	go ch.inactiveChannel()
+	select {
+	case <-handler._Entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("teardown did not reach the Inactive handler")
+	}
+
+	closeFuture := ch.Close()
+	select {
+	case <-closeFuture.Done():
+		t.Fatal("Close settled before the Inactive handlers finished")
+	case <-ch.CloseFuture().Done():
+		t.Fatal("CloseFuture settled before the Inactive handlers finished")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(handler._Release)
+	requireDoneFuture(t, closeFuture)
+	assert.NoError(t, closeFuture.Error())
+	requireDoneFuture(t, ch.CloseFuture())
+}
+
+// An activation racing a teardown waits for its handlers, so they never see the channel active again.
+func TestDefaultChannel_ActivationWaitsForTeardown(t *testing.T) {
+	ch := &_CloseOrderChannel{}
+	ch.init(ch)
+	handler := &_GatedInactiveHandler{_Entered: make(chan struct{}), _Release: make(chan struct{}), _States: make(chan bool, 1)}
+	ch.Pipeline().AddLast("GATE", handler)
+	ch.activeChannel()
+
+	go ch.inactiveChannel()
+	select {
+	case <-handler._Entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("teardown did not reach the Inactive handler")
+	}
+
+	activated := make(chan struct{})
+	go func() {
+		ch.activeChannel()
+		close(activated)
+	}()
+	select {
+	case <-activated:
+		t.Fatal("activation did not wait for the teardown in progress")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(handler._Release)
+	select {
+	case active := <-handler._States:
+		assert.False(t, active, "Inactive ran while the channel was active again")
+	case <-time.After(2 * time.Second):
+		t.Fatal("Inactive handler did not run")
+	}
+
+	select {
+	case <-activated:
+	case <-time.After(2 * time.Second):
+		t.Fatal("activation did not resume after the teardown")
+	}
+}
+
+// A teardown queued behind _InactiveMu ends the alive future current when it gets the lock, never one that an
+// activation replaced while it waited.
+func TestDefaultChannel_TeardownReadsAliveUnderInactiveMu(t *testing.T) {
+	ch := &_CloseOrderChannel{}
+	ch.init(ch)
+	ch.activeChannel()
+
+	// Hold the lock as an activation would, so the teardown queues before it reads alive.
+	ch._InactiveMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		ch.inactiveChannel()
+		close(done)
+	}()
+
+	// The sleep only lets the teardown reach the lock; one that starts late reads the new future and still passes.
+	time.Sleep(50 * time.Millisecond)
+	ch.aliveMu.Lock()
+	ch.alive = concurrent.NewFuture()
+	ch.aliveMu.Unlock()
+	ch._InactiveMu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("teardown did not finish")
+	}
+
+	assert.False(t, ch.IsActive(), "teardown completed a superseded alive future")
 }

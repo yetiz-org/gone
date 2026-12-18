@@ -499,7 +499,8 @@ func (i *_Input) _Check(name string, path string, method string, index bool) {
 
 // _Binding places a decoded input in the REST request. Nil pointers, zero values, and empty slices are not sent as
 // query values, and a nil *File sends no part; ancestor IDs are always sent for _Target to validate. A declared
-// endpoint ID must be nonempty. An input implementing BindingAdjuster then adds its fixed values.
+// endpoint ID must be nonempty. An input implementing BindingAdjuster, with a value or pointer receiver, then adds
+// its fixed values.
 func (i *_Input) _Binding(value any) (binding Binding, ok bool) {
 	input := reflect.ValueOf(value)
 	binding = Binding{IDs: map[string]string{}, Query: url.Values{}, Files: map[string]File{}}
@@ -536,7 +537,11 @@ func (i *_Input) _Binding(value any) (binding Binding, ok bool) {
 		}
 	}
 
-	if adjuster, found := value.(BindingAdjuster); found {
+	// The decoded input is boxed by value, which reaches only value-receiver methods; a pointer to a copy also
+	// reaches pointer-receiver methods.
+	addressable := reflect.New(input.Type())
+	addressable.Elem().Set(input)
+	if adjuster, found := addressable.Interface().(BindingAdjuster); found {
 		binding = adjuster.AdjustBinding(binding)
 	}
 

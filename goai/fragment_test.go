@@ -66,7 +66,8 @@ func TestEmitYAMLFailsOnUnknownFragment(t *testing.T) {
 	})
 
 	require.Error(t, doc.Err())
-	assert.Contains(t, doc.Err().Error(), `"goai-test-missing"`)
+	assert.Contains(t, doc.Err().Error(), "_DocstringTestHandler.Post: unknown docstring fragment")
+	assert.NotContains(t, doc.Err().Error(), "goai-test-missing")
 	_, err := EmitYAML(doc)
 	require.Error(t, err)
 }

@@ -33,7 +33,7 @@ Route walking remains authoritative for method and path topology. `@goai.endpoin
 | Need | Directive |
 | --- | --- |
 | Operation | `@goai.endpoint POST /v1/invoices` |
-| Endpoint-scoped override | `@goai.endpoint.param GET /v1/orgs/{orgs_id}/songs path orgs_id string required "Organization ID."` |
+| Endpoint-scoped override | `@goai.endpoint.param GET /v1/customers/{customer_id}/invoices path customer_id string required "Customer ID."` |
 | Summary | `@goai.summary Create an invoice` |
 | Description | repeat `@goai.description ...` lines |
 | Query/path/header param | `@goai.param query limit integer optional "Page size." default=25` |
@@ -44,32 +44,48 @@ Route walking remains authoritative for method and path topology. `@goai.endpoin
 | Example | `@goai.example response 201 application/json created example={"summary":"Created","value":{"id":"inv_123"}}` |
 | Security | `@goai.security OAuth2 invoices:write` or `@goai.security none` |
 | Link/callback/extension | `@goai.link ...`, `@goai.callback name {...}`, `@goai.extension x-key {...}` |
+| Registered description text | `@goai.fragment refund-policy` |
 | Long descriptions | repeat `@goai.requestBody.description`, `@goai.response.description`, `@goai.header.description`, `@goai.link.description`, `@goai.example.description`, `@goai.server.description`, `@goai.externalDocs.description` |
 
 Use `schemaType=SomeStruct` for local DTOs and `schemaType=alias.SomeStruct` for imported DTOs. Generics such as `Page[Item]` and `alias.Page[alias.Item]` are supported. The alias must match the handler file import alias. Explicit `schema={...}` wins over struct resolution. Use compact one-line JSON for `schema=...`, `example=...`, callbacks, and extensions.
+
+## Values Known at Startup
+
+For enum values or description text that only exist when the program starts, register them during package initialization:
+
+```go
+func init() {
+	goai.RegisterEnum(func() []InvoiceStatus { return billing.InvoiceStatuses() })
+	goai.RegisterFragment("refund-policy", func() string { return billing.RefundPolicyMarkdown() })
+}
+```
+
+`RegisterEnum[T]` fills `enum` on every schema built for the named string or integer type `T`, including `schemaType=` structs, `@goai.param` types, and pointer or slice elements; an explicit `enum=` replaces those values for that one schema. `@goai.fragment <name>` inserts the registered text where it appears among `@goai.description` lines; struct tags cannot use fragments. A used enum without values or an unregistered fragment name makes `Document.Err` non-nil, and `EmitYAML`, `RunCLI`, `RunCLIFromConfig`, and the runtime `Handler` then fail instead of emitting an incomplete spec.
 
 ## Multiple Endpoints
 
 Use repeated `@goai.endpoint` lines when the same method serves multiple API paths. Put only truly shared metadata on the normal directives. Put path-specific metadata, including summary, description, params, request bodies, responses, and nested descriptions, on `@goai.<directive>[index]`.
 
 ```go
-// List returns songs.
+// Index lists invoices.
 //
-// @goai.endpoint GET /api/v1/organizations/{organizations_id}/albums/songs/{songs_id}
-// @goai.endpoint GET /api/v1/organizations/{organizations_id}/songs/{songs_id}
-// @goai.summary[0] 取得組織專輯歌曲
-// @goai.description[0] 回傳指定組織專輯底下的歌曲。
-// @goai.summary[1] 取得組織歌曲
-// @goai.description[1] 回傳指定組織底下的歌曲。
+// @goai.endpoint GET /v1/customers/{customer_id}/invoices
+// @goai.endpoint GET /v1/invoices
+// @goai.summary[0] List a customer's invoices
+// @goai.description[0] Returns the invoices billed to one customer.
+// @goai.summary[1] List invoices
+// @goai.description[1] Returns invoices across all customers.
+// @goai.operationId[0] billing.listCustomerInvoices
+// @goai.operationId[1] billing.listInvoices
 // @goai.param query limit integer optional "Page size."
-// @goai.param[0] query include_album_context boolean optional "Include album context."
-// @goai.response 200 "OK" mediaType=application/json schemaType=SongListResponse
-func (h *SongsHandler) Index(ctx channel.HandlerContext, req *ghttp.Request, resp *ghttp.Response, params map[string]any) ghttp.ErrorResponse {
+// @goai.param[0] path customer_id string required "Customer ID."
+// @goai.response 200 "OK" mediaType=application/json schemaType=InvoiceListResponse
+func (h *BillingHandler) Index(ctx channel.HandlerContext, req *ghttp.Request, resp *ghttp.Response, params map[string]any) ghttp.ErrorResponse {
 	return nil
 }
 ```
 
-In this example `summary[0]`, `description[0]`, and `param[0]` apply only to the first declared endpoint, while `summary[1]` and `description[1]` apply only to the second. Plain `@goai.summary` or `@goai.description` remains shared by all declared endpoints. Use the longer `@goai.endpoint.<directive> METHOD /path ...` form when the endpoint index would be unclear.
+In this example `summary[0]`, `description[0]`, `operationId[0]`, and `param[0]` apply only to the first declared endpoint, while `summary[1]`, `description[1]`, and `operationId[1]` apply only to the second. Give each endpoint its own `operationId[index]`; otherwise every endpoint of the method gets the same generated operationId. Plain `@goai.summary` or `@goai.description` remains shared by all declared endpoints. Use the longer `@goai.endpoint.<directive> METHOD /path ...` form when the endpoint index would be unclear.
 
 ## Struct Tags
 
@@ -133,6 +149,7 @@ func (h *BillingHandler) Create(ctx channel.HandlerContext, req *ghttp.Request, 
 - Path params that exist on only one mounted endpoint use `@goai.param[index]` or long-form `@goai.endpoint.param`, not shared `@goai.param`.
 - DTO fields have correct `json` tags; optional fields use `omitempty` only when optional in the API.
 - DTO field constraints use supported `goai:"..."` keys only; add representative examples where useful, and remember unknown keys are ignored.
+- Every `@goai.fragment` name is registered with `goai.RegisterFragment`, and every `goai.RegisterEnum` source used by the spec returns at least one value; otherwise generation fails with `Document.Err`.
 - Docstring extraction is enabled with `OperationDocExtractor: goai.DefaultOperationDocExtractor()` or `enableDocstringExtraction: true` in `goai.yaml`.
 - `goai.yaml` is optional for simple single-output generators because `goai.RunCLI` can receive `RunOptions` directly. Prefer `goai.yaml` with `RunCLIFromConfig` when the project needs multiple profile outputs, base-spec merge settings, security schemes, servers, path exclusions, or non-code-owned generation policy.
 - Generate the spec, then inspect YAML for path, method, operationId, tags, security, requestBody, responses, examples, and component schema names.
@@ -159,5 +176,7 @@ For a project handler, run its goai generator, for example `go run ./cmd/goaispe
 | Putting a path param shared across one handler method but absent from some mounted routes on `@goai.param`. | Move it to `@goai.endpoint.param METHOD /path ...` for only the route that has that path variable. |
 | Relying on Go field comments for schema descriptions. | Add `goai:"description=..."` tags to DTO fields. |
 | Placing docs on package-level helper functions. | Put parsed directives on the handler receiver method. |
+| Expecting a verb the handler only inherits from a project base type to appear in the spec. | goai emits only methods declared on the handler type; declare the method on the handler. `goai.Register(&Leaf{}, "POST", ...)` also emits an inherited method, but only when no declared method already covers that HTTP method (a declared `Index` covers GET). |
 | Misspelling `goai` tag keys. | Check generated YAML because unknown keys are ignored. |
+| Misspelling a directive (`@goai.paramm`), leaving it empty, leaving out its required fields, or leaving a quote open. | Read the generator's `goai: warning:` lines, which name the handler method and directive kind; it skips the directive without failing the run. |
 | Assuming comments changed routing or status codes. | Check actual route registration and handler response behavior. |

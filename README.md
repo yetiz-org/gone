@@ -167,6 +167,7 @@ Buffered bodies hold up to the per-request limit and share the server's `channel
 - `Request.RenewSession()` deletes the previous session from the store. With the memory provider, a concurrent request still holding the previous session cannot store it again. A provider that loads a separate copy per request, such as Redis, can still have a concurrent request store its copy under the previous ID again, including any credentials that copy already held; preventing that needs the provider to refuse saves for deleted IDs.
 - `DefaultSession` is safe for concurrent requests sharing one session. `Data()` returns the live map, which is not synchronized; when other requests may write the same session, for example while rendering a template, read `Snapshot()` instead, which returns a copy taken under the session lock. The memory provider keeps at most `MaxSessions` sessions (default 100,000); going over it drops expired sessions and then the least recently saved ones until a tenth of the cap is free. Saves running concurrently can briefly exceed the cap until the next save evicts again. Traffic that keeps creating sessions can therefore end idle sessions early; use a shared store such as Redis, or rate-limit session creation, when that matters.
 - `ghttp.TrustForwardedFor` now trusts no peer by default. Set an exact proxy-IP/CIDR callback at startup when forwarded addresses are required. `WrapRequest` walks `X-Forwarded-For` from the socket peer toward the client and stops at the first untrusted hop; a malformed chain keeps the socket address. `Request.SocketRemoteAddr()` preserves the original direct peer for audit.
+- `SitemapHandlerTask` builds `<loc>` from `SitemapBaseURL` when set. Without it, the scheme is the `X-Forwarded-Proto` value (`http` or `https` only) from a peer accepted by `ghttp.TrustForwardedFor`, otherwise `https` for TLS requests and `http` for the rest, and the host is the request `Host`, which the client chooses. Set `SitemapBaseURL` in production, especially behind a shared cache.
 - `LogHandler` logs the headers in `RedactHeaders` (by default `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie`) as `[REDACTED]`; clear it to log every value.
 - gone writes `Request.LogURI()` as the request URI in its logs (`LogHandler`, `DispatchHandler`, the server and `gws`). It is `RequestURI()` unless the server sets the child parameter `ghttp.ParamLogURI` to a `func(req *ghttp.Request) string`, whose result is logged instead, for example to keep credentials carried in a path or query out of logs. Handlers still read the full URI.
 - The default 404 is local `text/plain; charset=utf-8` content (`404 Not Found`), with no third-party resource.
@@ -234,7 +235,7 @@ func (h *UserDetailTask) Get(ctx channel.HandlerContext, req *ghttp.Request, res
 - `/users`: fixed path.
 - `/users/{user_id}`: named parameter stored for `GetID("user_id", params)`.
 - `/users/:user_id`: colon parameter form.
-- `/assets/*`: wildcard recursive endpoint, with the wildcard value stored under `"*"`.
+- `/assets/*`: wildcard recursive endpoint, with the wildcard value stored under `"*"`. An endpoint takes one ID segment, so with both `/files` and `/files/*` registered, `/files/x` reaches `/files` with ID `x` and `/files/a/b` reaches the wildcard.
 
 Common HTTP task methods:
 
@@ -242,6 +243,7 @@ Common HTTP task methods:
 - `Head`: handles HEAD requests.
 - `Index`: for GET requests that hit the final index node. If it returns `NotImplemented`, dispatch falls back to `Get`.
 - `Post` and `Create`: for POST requests. On the final index node, `Create` is tried before `Post`.
+- `NotImplemented` returned outside these two fallbacks, and a request with a method not listed here, answer `501 Not Implemented`.
 - `Put`, `Patch`, `Delete`, `Options`, `Trace`, and `Connect`: handle their matching HTTP methods.
 - `PreCheck`, `Before`, `After`, and `ErrorCaught`: request lifecycle hooks.
 
@@ -293,7 +295,7 @@ Declare the tool input once with `json` and `gmcp` tags. Each top-level field ha
 
 The output schema comes from `Out`. Its fields accept only `description`, `example`, `deprecated`, `items.description`, and `items.example`, because every result is validated against the output schema: null and the inferred required list are kept, and `gmcp.ID` is not pattern-checked. Without `gmcp` tags the output schema is the one the SDK infers. To return something the REST response does not carry, pass `gmcp.WithOutputAdjuster(adjust)` to `NewTool`, where `adjust` is a `gmcp.OutputAdjuster[In, Out]`: `func(ctx context.Context, input In, output Out) (Out, error)`. It runs only after a successful REST call, on the output decoded from the response, so routes, acceptances, and handlers still decide whether the call succeeds; several adjusters run in the order given, the result is validated against the output schema of `Out`, and a returned error fails the call with `internal_error`. A handler usually passes one of its own methods, so the adjuster can compute the value from the input and the handler's dependencies, as `Items.MCPIndex` in the example below does.
 
-Binary content travels as `gmcp.DataURL`, one RFC 2397 data URL string in base64 form such as `data:image/png;base64,iVBORw0KGgo=`. Its media type needs a type and subtype, may carry parameters (`data:text/plain;charset=utf-8;base64,...`), and is kept as written. Only lowercase `data:` and `;base64` are accepted, the base64 needs its padding, and percent-encoded data URLs are rejected. A `file=<form field>` field is a required `gmcp.File` or an optional `*gmcp.File`, sent as `{"filename": "cover.png", "data": "data:image/png;base64,..."}`. A tool with file fields forwards `multipart/form-data` with one part per file field, named by the tag, carrying the filename and the data URL media type as its `Content-Type`. File fields cannot be used by GET tools, together with `body`, or inside the body. A call fails with `invalid_argument` when a filename is empty, `.`, or `..`, or contains `/`, `\`, or a control character, or when the data URL is malformed or empty; the REST handler still validates size and type. `Options.MaxBodyBytes` limits encoded multipart and JSON bodies, and `Options.MaxRequestBodyBytes` limits each MCP HTTP request; `MaxBodyBytes` is disabled when zero, while `MaxRequestBodyBytes` defaults to 4 MiB when zero and is disabled when negative. Base64 makes a request about 4/3 of the file size.
+Binary content travels as `gmcp.DataURL`, one RFC 2397 data URL string in base64 form such as `data:image/png;base64,iVBORw0KGgo=`. Its media type needs a type and subtype, may carry parameters (`data:text/plain;charset=utf-8;base64,...`), and is kept as written. Only lowercase `data:` and `;base64` are accepted, the base64 needs its padding, and percent-encoded data URLs are rejected. A `file=<form field>` field is a required `gmcp.File` or an optional `*gmcp.File`, sent as `{"filename": "receipt.png", "data": "data:image/png;base64,..."}`. A tool with file fields forwards `multipart/form-data` with one part per file field, named by the tag, carrying the filename and the data URL media type as its `Content-Type`. File fields cannot be used by GET tools, together with `body`, or inside the body. A call fails with `invalid_argument` when a filename is empty, `.`, or `..`, or contains `/`, `\`, or a control character, or when the data URL is malformed or empty; the REST handler still validates size and type. `Options.MaxBodyBytes` limits encoded multipart and JSON bodies, and `Options.MaxRequestBodyBytes` limits each MCP HTTP request; `MaxBodyBytes` is disabled when zero, while `MaxRequestBodyBytes` defaults to 4 MiB when zero and is disabled when negative. Base64 makes a request about 4/3 of the file size.
 
 When `Out` is `gmcp.Blob`, the forwarded request accepts `*/*` and a successful response body is returned as is: `{"filename": "report.pdf", "data": "data:application/pdf;base64,..."}`. The data URL takes the response `Content-Type`, or `application/octet-stream` when it is missing or invalid, and `filename` comes from a `Content-Disposition` file name that passes the same file name rules, and is omitted otherwise. The result content is one text summary, `{"media_type": ..., "filename": ...}`, so the base64 data is sent only once, in the structured content; output adjusters run before that summary is built. Any other `Out` still fails with `internal_error` on a non-JSON response.
 
@@ -308,7 +310,7 @@ MCP output limits are finite; zero selects the defaults below and negative value
 
 SSE events have independent budgets rather than a cumulative subscription-lifetime cap; an oversized event after stream commit terminates the stream instead of replacing already sent bytes. Output and schema JSON is encoded into capped writers with standard JSON marshaler and omission behavior. Explicit output schemas retain their schema-pointer, map, raw JSON and boolean forms, with defaults and validation applied. The limits bound framework-retained encoded bytes, not total process memory: handler/adjuster/custom marshaler allocations and the standard encoder's single-value scratch space are outside the limit. SDK result copies are bounded multiples of admitted output; no separate result re-encoding is performed just to check size.
 
-`Options.MaxBatchCalls` defaults to zero, rejecting every batch before SDK fan-out, including legacy requests without a version header. A positive value explicitly permits up to that many elements, including notifications. `MaxConcurrentCalls` defaults to 32 when zero and rejects excess calls without queueing; negative call limits are invalid. Each output limit is configured independently; the response writer rejects actual bytes that exceed its JSON or per-event cap.
+`Options.MaxBatchCalls` defaults to zero, rejecting every batch before SDK fan-out, including legacy requests without a version header. A positive value explicitly permits up to that many elements, including notifications. `MaxConcurrentCalls` defaults to 32 when zero and rejects excess calls without queueing; negative call limits are invalid. `MaxConcurrentSubscriptions` bounds open `subscriptions/listen` requests separately, because each holds its connection until the client cancels it; it defaults to 1024 when zero and rejects excess listens without queueing. A go-sdk client opens such a listen while connecting when it handles list changes, and its connect fails if the listen is rejected, so size the limit to the clients connected at once. Each output limit is configured independently; the response writer rejects actual bytes that exceed its JSON or per-event cap.
 
 Tags follow the goai tag syntax, so values cannot contain `;`. An `example` is parsed as the field type (JSON for numbers, booleans, arrays, and objects). `default` is not accepted because the SDK would write it into arguments and results.
 
@@ -343,17 +345,17 @@ func (h *Items) itemsLink(ctx context.Context, input struct{}, output ItemsLinkR
 	return output, nil
 }
 
-type CoverPostToolRequest struct {
-	Org   gmcp.ID   `json:"org" gmcp:"path=orgs;description=Organization ID."`
-	Cover gmcp.File `json:"cover" gmcp:"file=file;description=Cover image, JPEG or PNG."`
+type AttachmentPostToolRequest struct {
+	Org        gmcp.ID   `json:"org" gmcp:"path=orgs;description=Organization ID."`
+	Attachment gmcp.File `json:"attachment" gmcp:"file=file;description=Attachment, PDF or PNG."`
 }
 
-func (h *Cover) MCPPost() gmcp.Tool {
-	return gmcp.NewTool[CoverPostToolRequest, CoverPostResponse](&mcp.Tool{Name: "cover_upload", Description: "Upload a cover image."})
+func (h *Attachments) MCPPost() gmcp.Tool {
+	return gmcp.NewTool[AttachmentPostToolRequest, AttachmentPostResponse](&mcp.Tool{Name: "attachment_upload", Description: "Upload an attachment."})
 }
 
-func (h *Cover) MCPGet() gmcp.Tool {
-	return gmcp.NewTool[CoverGetToolRequest, gmcp.Blob](&mcp.Tool{Name: "cover_download", Description: "Download a cover image."})
+func (h *Attachments) MCPGet() gmcp.Tool {
+	return gmcp.NewTool[AttachmentGetToolRequest, gmcp.Blob](&mcp.Tool{Name: "attachment_download", Description: "Download an attachment."})
 }
 
 server := gmcp.New(&mcp.Implementation{Name: "app", Version: "1.0.0"}, gmcp.Options{ToolParam: "mcp_tool"})
@@ -434,7 +436,7 @@ ch.CloseFuture().Sync()
 
 UDP is connectionless. The `simpleudp` virtual channel exists to reuse the pipeline abstraction; it does not provide TCP-style delivery guarantees.
 
-Each `simpleudp` datagram must contain complete frames. `simpleudp.MaxFrameLength` limits each payload to 65,504 bytes, leaving room for its three-byte prefix within the 65,507-byte datagram budget. Oversized writes fail their future. Incomplete or oversized incoming datagrams report an error and are discarded with decoder state reset; later datagrams are decoded independently. Set `channel.ParamReadBufferSize` large enough for the datagrams your application accepts, because UDP reads discard bytes beyond the read buffer.
+Each `simpleudp` datagram must contain complete frames. `simpleudp.MaxFrameLength` limits each payload to 65,504 bytes, leaving room for its three-byte prefix within the 65,507-byte datagram budget. Oversized writes fail their future. Incomplete or oversized incoming datagrams report an error and are discarded with decoder state reset; later datagrams are decoded independently. `simpleudp` sets `channel.ParamReadBufferSize` on its client and server child channels to fit a `MaxFrameLength` frame with its prefix, so each blocked read holds one pooled 64 KiB buffer. When you build `gudp` channels yourself, set `channel.ParamReadBufferSize` large enough for the datagrams your application accepts, because UDP reads discard bytes beyond the read buffer.
 
 ## WebSocket
 
@@ -466,9 +468,8 @@ func main() {
 		SetEndpoint("/ws", &WSTask{})
 
 	bootstrap := channel.NewServerBootstrap()
-	bootstrap.
-		ChannelType(&ghttp.ServerChannel{}).
-		SetParams(gws.ParamCheckOrigin, false)
+	bootstrap.ChannelType(&ghttp.ServerChannel{})
+	bootstrap.SetChildParams(gws.ParamCheckOrigin, false)
 	bootstrap.ChildHandler(channel.NewInitializer(func(ch channel.Channel) {
 		ch.Pipeline().
 			AddLast("DISPATCH", ghttp.NewDispatchHandler(route)).
@@ -539,7 +540,7 @@ bootstrap.SetParams(channel.ParamWriteTimeout, 100)
 
 Common parameters:
 
-- `channel.ParamReadBufferSize`: net channel read buffer size.
+- `channel.ParamReadBufferSize`: net channel read buffer size in bytes (default 1024; nonpositive uses the default).
 - `channel.ParamReadTimeout`: read timeout in milliseconds.
 - `channel.ParamWriteTimeout`: write timeout in milliseconds. WebSocket data writes apply it for each message; nonpositive values explicitly clear the write deadline.
 - `channel.ParamAcceptTimeout`: server child-channel accept timeout.
@@ -548,11 +549,12 @@ Common parameters:
 - `channel.ParamMaxQueuedWriteBytes`: per-channel in-flight/pending write budget, including 96 bytes of bookkeeping per entry (default 32 MiB; nonpositive uses the default). Read once on the first write; overflow fails that write and closes the channel.
 - `channel.ParamReadIdleTimeout`: close an accepted connection after receiving nothing for this many milliseconds (default 300,000; nonpositive disables it).
 - `channel.ParamMaxConnections`: connections a `gtcp` or `ghttp` server holds open at once (default 10,000; nonpositive disables it).
-- `gws.ParamCheckOrigin`: whether WebSocket upgrade checks request origin.
+- `gws.ParamCheckOrigin` (child parameter): whether WebSocket upgrade checks request origin (default true). Set it with `SetChildParams`; the server channel's own parameters do not reach the upgrade.
 - `gws.ParamWSReadLimit`: largest incoming WebSocket message in bytes (default 16 MiB; nonpositive disables this per-message limit). Each connection can hold one such message, so lower it when many connections are open. The shared input budget and absolute assembly deadline still apply. The default ping handler waits for each pong to be written, so a peer that does not read pongs stalls only its own reads; control frames do not extend an active message's assembly deadline.
 - `ghttp.ParamMaxBodyBytes`: largest HTTP request body in bytes (default 4 MiB; nonpositive disables this per-request limit). The shared input budget also applies when buffering the body.
 - `ghttp.ParamMaxInflightBodyBytes`: request body bytes an HTTP server's requests may hold at once (default 0; nonpositive disables it).
 - `ghttp.ParamLogURI` (child parameter): `func(req *ghttp.Request) string` returning the request URI gone writes in its logs (default `RequestURI()`).
+- `ghttp.ParamIdleTimeout`, `ghttp.ParamReadTimeout`, `ghttp.ParamReadHeaderTimeout` and `ghttp.ParamWriteTimeout`: HTTP server timeouts in seconds (default 60 each), set on the server bootstrap. `ghttp.ParamReadTimeout` and `ghttp.ParamWriteTimeout` are the same keys as `channel.ParamReadTimeout` and `channel.ParamWriteTimeout`, so on an HTTP server bootstrap those values are seconds, not milliseconds.
 - `ghttp.ParamShutdownTimeout`: seconds closing an HTTP server waits for requests in flight before closing their connections (default 5; nonpositive uses the default).
 - `gudp.ParamMaxPeers` and `gudp.ParamPeerIdleTimeout`: UDP server address limit and idle timeout in milliseconds.
 - `gudp.ParamMaxPeersPerIP`, `gudp.ParamNewPeersPerSecond` and `gudp.ParamNewPeerBurst`: UDP source-IP quota and server-wide new-peer token-bucket limits (default 128, 256/s and 256; nonpositive uses the defaults).

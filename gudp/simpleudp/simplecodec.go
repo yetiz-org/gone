@@ -18,6 +18,10 @@ const BODY = channel.ReplayState(3)
 // MaxFrameLength leaves space for a three-byte prefix in a 65,507-byte datagram.
 const MaxFrameLength = 65504
 
+// _ReadBufferSize fits the largest datagram SimpleCodec writes, a MaxFrameLength payload after its three-byte prefix;
+// a smaller read buffer would discard the rest of the datagram.
+const _ReadBufferSize = MaxFrameLength + 3
+
 // SimpleCodec handles encoding and decoding for UDP messages
 type SimpleCodec struct {
 	*channel.ReplayDecoder

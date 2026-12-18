@@ -1,9 +1,12 @@
 package goai
 
 import (
+	"crypto/sha256"
 	"encoding"
+	"encoding/hex"
 	"encoding/json"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,10 +47,18 @@ type schemaBuilder struct {
 	// enumValues memoizes registered enum values for one build; assembly starts from the values prepare resolved, so
 	// parallel profile assemblies do not call the registered sources again.
 	enumValues map[string][]any
+	// _DocIdentityOfName maps a component name to the identity of the docstring schema stored under it, so a doc
+	// schema of a different type with the same name gets its own name.
+	_DocIdentityOfName map[string]string
+	// _DocCheckedName maps a reflected type whose name a docstring schema held to the name it settled on after the
+	// two shapes were compared: the shared name, or its own.
+	_DocCheckedName map[reflect.Type]string
+	// _BuiltNames lists, in order, the components buildStruct stored, so a caller finds those one build added.
+	_BuiltNames []string
 }
 
 // newSchemaBuilder returns a builder writing into the supplied components.
-func newSchemaBuilder(components *Components) *schemaBuilder {
+func newSchemaBuilder(components *Components) (builder *schemaBuilder) {
 	if components == nil {
 		components = NewComponents()
 	}
@@ -59,6 +70,8 @@ func newSchemaBuilder(components *Components) *schemaBuilder {
 		pkgOfName:           map[string]string{},
 		resolvedSchemaNames: map[reflect.Type]string{},
 		enumValues:          map[string][]any{},
+		_DocIdentityOfName:  map[string]string{},
+		_DocCheckedName:     map[reflect.Type]string{},
 	}
 }
 
@@ -196,9 +209,127 @@ func (b *schemaBuilder) textMarshalerStructSchema(t reflect.Type) *Schema {
 
 	if _, exists := b.components.Schemas[name]; !exists {
 		b.components.Schemas[name] = &Schema{Type: "string"}
+		b._BuiltNames = append(b._BuiltNames, name)
+	} else if b._DocIdentityOfName[name] != "" && b._DocCheckedName[t] == "" {
+		name = b._ShareOrSplitDocName(t, name, func() (text *Schema) { return &Schema{Type: "string"} })
 	}
 
 	return &Schema{Ref: "#/components/schemas/" + name}
+}
+
+// _EmbeddedValueSchema returns the schema of an embedded struct that encodes as one JSON value instead of promoting
+// its fields, or nil. It registers no component for t, so a promoted struct leaves no orphan schema behind.
+func (b *schemaBuilder) _EmbeddedValueSchema(t reflect.Type) (schema *Schema) {
+	if t == reflect.TypeFor[time.Time]() {
+		return &Schema{Type: "string", Format: "date-time"}
+	}
+
+	return b.jsonValueWrapperSchema(t)
+}
+
+// _StructSchemaWithDepths is structSchema that also returns the embedding depth of each promoted property, which an
+// embedding struct needs to let the shallowest promoted field win. promoting holds the embedded struct types of this
+// object's promotion chain only, so a self-embedding pointer stops while a regular field still builds its own object.
+func (b *schemaBuilder) _StructSchemaWithDepths(t reflect.Type, promoting map[reflect.Type]bool) (schema *Schema, depths map[string]int) {
+	props := map[string]*Schema{}
+	var promoted []_PromotedStruct
+	directRequired := map[string]bool{}
+	var required []string
+	var embeddedSchemas []*Schema
+
+	for i := range t.NumField() {
+		field := t.Field(i)
+		embedded := field.Type
+		if embedded.Kind() == reflect.Pointer {
+			embedded = embedded.Elem()
+		}
+
+		// As in encoding/json, an embedded struct of an unexported type stays, since its fields may be exported.
+		if !field.IsExported() && !(field.Anonymous && embedded.Kind() == reflect.Struct) {
+			continue
+		}
+
+		// Exclude before flattening so hidden embedded fields stay private.
+		jsonTag := field.Tag.Get("json")
+		if field.Tag.Get("goai") == "-" || jsonTag == "-" {
+			continue
+		}
+
+		// An untagged embedded struct or struct pointer promotes its fields, as in encoding/json.
+		if tagName, _ := splitJSONTag(jsonTag, ""); field.Anonymous && tagName == "" && embedded.Kind() == reflect.Struct {
+			if inner := b._EmbeddedValueSchema(embedded); inner != nil {
+				embeddedSchemas = append(embeddedSchemas, inner)
+
+				continue
+			}
+
+			// A type already being promoted only repeats shallower fields, which win anyway.
+			if promoting[embedded] {
+				continue
+			}
+
+			promoting[embedded] = true
+			inner, innerDepths := b._StructSchemaWithDepths(embedded, promoting)
+			delete(promoting, embedded)
+			valueEmbed := embedded == field.Type
+			promoted = append(promoted, _PromotedStruct{_Schema: inner, _Depths: innerDepths, _ValueEmbed: valueEmbed})
+			if valueEmbed {
+				required = append(required, inner.Required...)
+			}
+
+			continue
+		}
+
+		name, omitempty := splitJSONTag(jsonTag, field.Name)
+		fieldSchema := b.build(field.Type)
+		if fieldSchema == nil {
+			continue
+		}
+
+		if desc := field.Tag.Get("goai"); desc != "" {
+			applyGoaiTag(fieldSchema, desc)
+		}
+
+		// The later of two direct fields with the same JSON name replaces the earlier, so it alone decides required.
+		props[name] = fieldSchema
+		directRequired[name] = !omitempty && field.Type.Kind() != reflect.Pointer
+		if directRequired[name] {
+			required = append(required, name)
+		}
+	}
+
+	required, depths = _PromoteEmbeddedFields(props, promoted, required, directRequired)
+	if len(props) == 0 && len(required) == 0 && len(embeddedSchemas) == 1 {
+		return embeddedSchemas[0], depths
+	}
+
+	return &Schema{Type: "object", Properties: props, Required: required}, depths
+}
+
+// _FullComponentName returns t's full component key. When a different type already holds that key, because
+// sanitizing spells distinct generic instantiations alike, it appends a hash of t's identity. Names are assigned first
+// come, so the keys are reproducible for a fixed input order.
+func (b *schemaBuilder) _FullComponentName(t reflect.Type) (name string) {
+	free := func(candidate string) (ok bool) {
+		owner, claimed := b.typeOfName[candidate]
+
+		return (!claimed || owner == t) && !b._NameHeldByOther(candidate, t.PkgPath()+"\x00"+t.Name())
+	}
+
+	name = fullSchemaComponentName(t)
+	if free(name) {
+		return name
+	}
+
+	// Types reflection cannot tell apart, such as same-named function-local types of one package, share the package
+	// path and string the hash covers, so a numeric suffix keeps them apart; only their keys depend on build order.
+	hashed := name + "." + _IdentityHash(t.PkgPath()+"\x00"+t.String())
+	name = hashed
+	for n := 2; !free(name); n++ {
+		name = hashed + "." + strconv.Itoa(n)
+	}
+
+	return name
 }
 
 func typeImplementsTextMarshaler(t reflect.Type) bool {
@@ -215,22 +346,27 @@ func typeImplementsJSONUnmarshaler(t reflect.Type) bool {
 
 // buildStruct registers (if not already) and returns either a $ref to a
 // named component or an inline object schema for anonymous structs.
-func (b *schemaBuilder) buildStruct(t reflect.Type) *Schema {
+func (b *schemaBuilder) buildStruct(t reflect.Type) (schema *Schema) {
 	name := b.componentName(t)
 
 	if name != "" {
-		if existing, ok := b.components.Schemas[name]; ok && existing != nil {
-			return &Schema{Ref: "#/components/schemas/" + name}
+		// Recursion guard: a type being built refers to the name it is being built under.
+		if building, recursing := b.visiting[t]; recursing {
+			return &Schema{Ref: "#/components/schemas/" + building}
 		}
 
-		// Recursion guard: insert a placeholder before descending.
-		if _, recursing := b.visiting[t]; recursing {
+		if existing, ok := b.components.Schemas[name]; ok && existing != nil {
+			if b._DocIdentityOfName[name] != "" && b._DocCheckedName[t] == "" {
+				name = b._ShareOrSplitDocName(t, name, func() (object *Schema) { return b.structSchema(t) })
+			}
+
 			return &Schema{Ref: "#/components/schemas/" + name}
 		}
 
 		b.visiting[t] = name
-		schema := b.structSchema(t)
+		schema = b.structSchema(t)
 		b.components.Schemas[name] = schema
+		b._BuiltNames = append(b._BuiltNames, name)
 		delete(b.visiting, t)
 
 		return &Schema{Ref: "#/components/schemas/" + name}
@@ -242,61 +378,61 @@ func (b *schemaBuilder) buildStruct(t reflect.Type) *Schema {
 // structSchema builds the actual object Schema for a struct type, walking
 // exported fields and respecting `json` and `goai` struct tags.
 func (b *schemaBuilder) structSchema(t reflect.Type) (schema *Schema) {
-	props := map[string]*Schema{}
-	var required []string
-	var embeddedSchemas []*Schema
+	schema, _ = b._StructSchemaWithDepths(t, map[reflect.Type]bool{})
 
-	for i := range t.NumField() {
-		field := t.Field(i)
-		if !field.IsExported() {
-			continue
-		}
+	return schema
+}
 
-		// Exclude before flattening so hidden embedded fields stay private.
-		jsonTag := field.Tag.Get("json")
-		if field.Tag.Get("goai") == "-" || jsonTag == "-" {
-			continue
-		}
+// _PromotedStruct is the schema of an untagged embedded struct whose properties its embedding struct promotes.
+type _PromotedStruct struct {
+	_Schema *Schema
+	// _Depths holds the depth within _Schema of each property it promoted from its own embeds; a direct field of
+	// _Schema is absent, meaning depth 0.
+	_Depths map[string]int
+	// _ValueEmbed is false for a pointer embed, whose fields are never required.
+	_ValueEmbed bool
+}
 
-		// Embedded struct: flatten its fields up.
-		if field.Anonymous && field.Type.Kind() == reflect.Struct {
-			inner := b.build(field.Type)
-			if inner != nil && inner.Ref == "" && inner.Type != "object" {
-				embeddedSchemas = append(embeddedSchemas, inner)
-
+// _PromoteEmbeddedFields adds the properties promoted from embedded structs, in declaration order, to props, which
+// holds the direct fields, and returns required without duplicates plus the depth of each promoted property. As in
+// encoding/json, a direct field shadows promoted fields with the same JSON name and a shallower promoted field shadows
+// a deeper one; the later declaration wins at equal depth. Only the shadowing field decides whether its name is
+// required.
+func _PromoteEmbeddedFields(props map[string]*Schema, promoted []_PromotedStruct, required []string, directRequired map[string]bool) (merged []string, depths map[string]int) {
+	depths = map[string]int{}
+	winners := map[string]_PromotedStruct{}
+	for _, embed := range promoted {
+		for name := range embed._Schema.Properties {
+			depth := embed._Depths[name] + 1
+			if _, direct := props[name]; direct {
 				continue
 			}
 
-			inner = b.structSchema(field.Type)
-			for k, v := range inner.Properties {
-				props[k] = v
+			if shallowest, seen := depths[name]; seen && shallowest < depth {
+				continue
 			}
-			required = append(required, inner.Required...)
 
-			continue
-		}
-
-		name, omitempty := splitJSONTag(jsonTag, field.Name)
-		fieldSchema := b.build(field.Type)
-		if fieldSchema == nil {
-			continue
-		}
-
-		if desc := field.Tag.Get("goai"); desc != "" {
-			applyGoaiTag(fieldSchema, desc)
-		}
-
-		props[name] = fieldSchema
-		if !omitempty && field.Type.Kind() != reflect.Pointer {
-			required = append(required, name)
+			depths[name] = depth
+			winners[name] = embed
 		}
 	}
 
-	if len(props) == 0 && len(required) == 0 && len(embeddedSchemas) == 1 {
-		return embeddedSchemas[0]
+	for _, name := range required {
+		isRequired := directRequired[name]
+		if winner, ok := winners[name]; ok {
+			isRequired = winner._ValueEmbed && slices.Contains(winner._Schema.Required, name)
+		}
+
+		if isRequired && !slices.Contains(merged, name) {
+			merged = append(merged, name)
+		}
 	}
 
-	return &Schema{Type: "object", Properties: props, Required: required}
+	for name, winner := range winners {
+		props[name] = winner._Schema.Properties[name]
+	}
+
+	return merged, depths
 }
 
 // componentName returns the canonical Components.Schemas key for a struct
@@ -311,9 +447,13 @@ func (b *schemaBuilder) structSchema(t reflect.Type) (schema *Schema) {
 // componentName is a method on schemaBuilder because collision tracking
 // must be scoped to a single Build pass — using a package-level map would
 // leak state across independent Build calls.
-func (b *schemaBuilder) componentName(t reflect.Type) string {
+func (b *schemaBuilder) componentName(t reflect.Type) (name string) {
 	if t.Name() == "" {
 		return ""
+	}
+
+	if checked := b._DocCheckedName[t]; checked != "" {
+		return checked
 	}
 
 	pkg := t.PkgPath()
@@ -325,7 +465,7 @@ func (b *schemaBuilder) componentName(t reflect.Type) string {
 	return b.uniqueComponentName(short, t)
 }
 
-func (b *schemaBuilder) uniqueComponentName(name string, t reflect.Type) string {
+func (b *schemaBuilder) uniqueComponentName(name string, t reflect.Type) (unique string) {
 	if name == "" {
 		return ""
 	}
@@ -336,7 +476,7 @@ func (b *schemaBuilder) uniqueComponentName(name string, t reflect.Type) string 
 			return name
 		}
 
-		full := fullSchemaComponentName(t)
+		full := b._FullComponentName(t)
 		b.typeOfName[full] = t
 		b.pkgOfName[full] = pkg
 
@@ -344,7 +484,7 @@ func (b *schemaBuilder) uniqueComponentName(name string, t reflect.Type) string 
 	}
 
 	if existing, seen := b.pkgOfName[name]; seen && existing != pkg {
-		full := fullSchemaComponentName(t)
+		full := b._FullComponentName(t)
 		b.typeOfName[full] = t
 		b.pkgOfName[full] = pkg
 
@@ -353,8 +493,8 @@ func (b *schemaBuilder) uniqueComponentName(name string, t reflect.Type) string 
 
 	if _, exists := b.components.Schemas[name]; exists {
 		existingPkg := b.pkgOfName[name]
-		if existingPkg == "" || existingPkg != pkg {
-			full := fullSchemaComponentName(t)
+		if existingPkg == "" || existingPkg != pkg || b._NameHeldByOther(name, t.PkgPath()+"\x00"+t.Name()) {
+			full := b._FullComponentName(t)
 			b.typeOfName[full] = t
 			b.pkgOfName[full] = pkg
 
@@ -374,10 +514,10 @@ func (b *schemaBuilder) schemaComponentBaseName(t reflect.Type) (name string) {
 	}
 
 	if t.PkgPath() == "" {
-		return t.Name()
+		return _ComponentTypeName(t)
 	}
 
-	return shortPkgName(t.PkgPath()) + "." + t.Name()
+	return _ComponentKey(shortPkgName(t.PkgPath())+"."+_ComponentTypeName(t), t.PkgPath()+"\x00"+t.Name())
 }
 
 func (b *schemaBuilder) lookupSchemaName(t reflect.Type) (name string) {
@@ -403,6 +543,105 @@ func (b *schemaBuilder) lookupSchemaName(t reflect.Type) (name string) {
 	return name
 }
 
+// _NameHeldByOther reports whether a type other than the one with identity, reflected or documented, holds name.
+// identity is spelled as the docstring parser records it, PkgPath()+"\x00"+Name() for a reflected type; equal
+// identities name the same type, which shares the name.
+func (b *schemaBuilder) _NameHeldByOther(name string, identity string) (held bool) {
+	if holder := b.typeOfName[name]; holder != nil && holder.PkgPath()+"\x00"+holder.Name() != identity {
+		return true
+	}
+
+	docIdentity := b._DocIdentityOfName[name]
+
+	return docIdentity != "" && docIdentity != identity
+}
+
+// _ShareOrSplitDocName decides, for t, whose name a docstring schema of an equal identity holds, whether the two are
+// one type: equal identities across the two paths do not prove it, because a function-local type spells like a
+// top-level type of its package. Every path that hands a reflected type a component goes through it. It builds t's
+// schema with build under a placeholder name, so a recursive reference does not yet commit to a name, and shares name
+// when the shapes match; otherwise t gets a distinct name. Either way the placeholder references in t's schema and in
+// every component built meanwhile are rewritten to the result.
+func (b *schemaBuilder) _ShareOrSplitDocName(t reflect.Type, name string, build func() (schema *Schema)) (settled string) {
+	built := len(b._BuiltNames)
+	placeholder := "#/components/schemas/\x00" + name
+	b.visiting[t] = strings.TrimPrefix(placeholder, "#/components/schemas/")
+	schema := build()
+	delete(b.visiting, t)
+
+	comparer := &_ShapeComparer{_Right: b._SchemaOfRef, _Assumed: map[[2]string]bool{}}
+	comparer._Left = func(ref string) (target *Schema) {
+		if ref == placeholder {
+			return schema
+		}
+
+		return b._SchemaOfRef(ref)
+	}
+
+	settled = name
+	if !comparer._Same(schema, b.components.Schemas[name]) {
+		if b.typeOfName[name] == t {
+			delete(b.typeOfName, name)
+		}
+
+		settled = b._DistinctComponentName(fullSchemaComponentName(t), "reflect", t.PkgPath()+"\x00"+t.Name(), nil)
+		b.typeOfName[settled] = t
+		b.pkgOfName[settled] = t.PkgPath()
+		b.components.Schemas[settled] = schema
+	}
+
+	refs := map[string]string{placeholder: "#/components/schemas/" + settled}
+	_RewriteSchemaRef(schema, refs)
+	for _, key := range b._BuiltNames[built:] {
+		_RewriteSchemaRef(b.components.Schemas[key], refs)
+	}
+
+	if settled != name {
+		b._BuiltNames = append(b._BuiltNames, settled)
+	}
+
+	b._DocCheckedName[t] = settled
+
+	return settled
+}
+
+// _SchemaOfRef returns the component a ref names, or nil.
+func (b *schemaBuilder) _SchemaOfRef(ref string) (schema *Schema) {
+	name, found := strings.CutPrefix(ref, "#/components/schemas/")
+	if !found {
+		return nil
+	}
+
+	return b.components.Schemas[name]
+}
+
+// _DistinctComponentName returns full when no component, reflected type, or docstring schema holds it, then full plus
+// the hash of source and identity, then that plus a numeric suffix, so a type that may not share a held name gets one
+// of its own whichever path builds it. A candidate reuse accepts, one this type already settled on, is returned
+// instead of a later free one: candidates are only ever taken, so the one it settled on still comes first.
+func (b *schemaBuilder) _DistinctComponentName(full string, source string, identity string, reuse func(candidate string) (same bool)) (name string) {
+	usable := func(candidate string) (ok bool) {
+		_, exists := b.components.Schemas[candidate]
+		if !exists && b.typeOfName[candidate] == nil && b._DocIdentityOfName[candidate] == "" {
+			return true
+		}
+
+		return reuse != nil && reuse(candidate)
+	}
+
+	if usable(full) {
+		return full
+	}
+
+	hashed := full + "." + _IdentityHash(source+"\x00"+identity)
+	name = hashed
+	for n := 2; !usable(name); n++ {
+		name = hashed + "." + strconv.Itoa(n)
+	}
+
+	return name
+}
+
 func schemaNameFromProvider(t reflect.Type) string {
 	if t == nil || t.Name() == "" {
 		return ""
@@ -419,12 +658,222 @@ func schemaNameFromProvider(t reflect.Type) string {
 	return _SanitizeComponentName(strings.TrimSpace(provider.GOAISchemaName()))
 }
 
-func fullSchemaComponentName(t reflect.Type) string {
+func fullSchemaComponentName(t reflect.Type) (name string) {
 	if t.PkgPath() == "" {
-		return t.Name()
+		return _ComponentTypeName(t)
 	}
 
-	return strings.ReplaceAll(t.PkgPath(), "/", ".") + "." + t.Name()
+	return _ComponentKey(strings.ReplaceAll(t.PkgPath(), "/", ".")+"."+_ComponentTypeName(t), t.PkgPath()+"\x00"+t.Name())
+}
+
+// _ComponentTypeName spells a generic instantiation's name, which embeds its type arguments' import paths and
+// brackets, the way the docstring parser names the same instantiation ("Page[[]*a/b.User]" becomes
+// "Page.array.ptr.a.b.User"). When that spelling loses information, because sanitizing changed it or an array length
+// was dropped, it appends a hash of the type's identity, so distinct types never share a key. A non-generic name
+// stays unchanged unless sanitizing changes it; then it gets the same hash, of the package path and name, that the
+// docstring parser appends, so both paths still share one component.
+func _ComponentTypeName(t reflect.Type) (name string) {
+	name = t.Name()
+	if !strings.Contains(name, "[") {
+		if sanitized := _SanitizeComponentName(name); sanitized != name {
+			return sanitized + "." + _IdentityHash(t.PkgPath()+"\x00"+name)
+		}
+
+		return name
+	}
+
+	lengthDropped := false
+	var out strings.Builder
+	for i := 0; i < len(name); i++ {
+		next := byte(0)
+		if i+1 < len(name) {
+			next = name[i+1]
+		}
+
+		switch c := name[i]; {
+		case c == '[' && next == ']':
+			out.WriteString("array.")
+			i++
+		case c == '[' && next >= '0' && next <= '9':
+			out.WriteString("array.")
+			i += strings.IndexByte(name[i:], ']')
+			lengthDropped = true
+		case c == '*':
+			out.WriteString("ptr.")
+		case c == '[' || c == '/' || c == ',':
+			out.WriteByte('.')
+		case c == ']':
+			// A closing bracket followed by a type, as in a map key or array length, separates; one that ends
+			// a type argument list does not.
+			if next != 0 && next != ']' && next != ',' {
+				out.WriteByte('.')
+			}
+		default:
+			out.WriteByte(c)
+		}
+	}
+
+	readable := out.String()
+	name = _SanitizeComponentName(readable)
+	if name != readable || lengthDropped || _HasLookalikeTypeArgument(t.Name()) {
+		name += "." + _IdentityHash(t.PkgPath()+"\x00"+t.Name())
+	}
+
+	return name
+}
+
+// _HasLookalikeTypeArgument reports whether a reflected generic name has a package-qualified type argument that the
+// docstring parser would also hash: one whose type or path segment is named like a lookalike word, or whose path has a
+// dot in a segment after the first. A bare word such as map is a builtin, which reflect never qualifies.
+func _HasLookalikeTypeArgument(name string) (lossy bool) {
+	tokens := strings.FieldsFunc(name, func(r rune) (separator bool) { return strings.ContainsRune("[]*, ", r) })
+	for _, token := range tokens {
+		lastDot := strings.LastIndexByte(token, '.')
+		if lastDot < 0 {
+			continue
+		}
+
+		if _LookalikeWords[token[lastDot+1:]] || _LossyImportPath(token[:lastDot]) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// _ComponentKey returns key, or, when sanitizing changes it, as a package directory with characters a component key
+// cannot hold does, the sanitized key plus the hash of identity, the type's package path and name, so the key stays
+// valid and unique. Both schema paths pass the same identity, so they share the key. A key whose type name already
+// ends in that hash keeps one.
+func _ComponentKey(key string, identity string) (valid string) {
+	sanitized := _SanitizeComponentName(key)
+	if sanitized == key {
+		return key
+	}
+
+	hash := "." + _IdentityHash(identity)
+	if strings.HasSuffix(sanitized, hash) {
+		return sanitized
+	}
+
+	return sanitized + hash
+}
+
+// _ShapeComparer compares two schemas by everything they emit. It compares every exported Schema field, so a field
+// added later is compared by default: both schema paths read titles, descriptions, examples, and constraints from the
+// same goai tags, so any difference means a different type. Child schemas go through the comparer, which follows each
+// side's $refs through its own lookup, so one type referenced under different names on the two schema paths still
+// compares equal; every other field must be deeply equal.
+type _ShapeComparer struct {
+	_Left  func(ref string) (schema *Schema)
+	_Right func(ref string) (schema *Schema)
+	// _Assumed holds the ref pairs being compared, so a recursive type compares equal to itself.
+	_Assumed map[[2]string]bool
+}
+
+// _Same reports whether left, read through c._Left, and right, read through c._Right, describe the same values.
+// Unexported fields are bookkeeping, not part of the schema, and are skipped.
+func (c *_ShapeComparer) _Same(left *Schema, right *Schema) (same bool) {
+	if left == nil || right == nil {
+		return left == right
+	}
+
+	leftValue, rightValue := reflect.ValueOf(left).Elem(), reflect.ValueOf(right).Elem()
+	for i := range leftValue.NumField() {
+		field := leftValue.Type().Field(i)
+		if !field.IsExported() {
+			continue
+		}
+
+		if !c._SameField(field.Name, leftValue.Field(i).Interface(), rightValue.Field(i).Interface()) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// _SameField compares the values of the Schema field name on both sides.
+func (c *_ShapeComparer) _SameField(name string, left any, right any) (same bool) {
+	switch leftTyped := left.(type) {
+	case *Schema:
+		rightTyped, ok := right.(*Schema)
+
+		return ok && c._Same(leftTyped, rightTyped)
+	case []*Schema:
+		rightTyped, ok := right.([]*Schema)
+
+		return ok && c._SameList(leftTyped, rightTyped)
+	case map[string]*Schema:
+		rightTyped, ok := right.(map[string]*Schema)
+		if !ok || len(leftTyped) != len(rightTyped) {
+			return false
+		}
+
+		for key, child := range leftTyped {
+			other, ok := rightTyped[key]
+			if !ok || !c._Same(child, other) {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	switch name {
+	case "Ref":
+		return left == "" && right == "" || c._SameRef(left.(string), right.(string))
+	case "Required":
+		// Each path lists required properties in its own order.
+		return slices.Equal(slices.Sorted(slices.Values(left.([]string))), slices.Sorted(slices.Values(right.([]string))))
+	default:
+		return reflect.DeepEqual(left, right)
+	}
+}
+
+// _SameRef reports whether the targets of two refs describe the same values; a target neither side can resolve
+// compares by name.
+func (c *_ShapeComparer) _SameRef(left string, right string) (same bool) {
+	if left == "" || right == "" {
+		return false
+	}
+
+	pair := [2]string{left, right}
+	if c._Assumed[pair] {
+		return true
+	}
+
+	leftTarget, rightTarget := c._Left(left), c._Right(right)
+	if leftTarget == nil && rightTarget == nil {
+		return left == right
+	}
+
+	c._Assumed[pair] = true
+
+	return c._Same(leftTarget, rightTarget)
+}
+
+// _SameList reports whether two schema lists match item by item.
+func (c *_ShapeComparer) _SameList(left []*Schema, right []*Schema) (same bool) {
+	if len(left) != len(right) {
+		return false
+	}
+
+	for i := range left {
+		if !c._Same(left[i], right[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// _IdentityHash returns the first 12 hex characters of the SHA-256 of identity, the suffix that keeps a lossy
+// component name unique.
+func _IdentityHash(identity string) (hash string) {
+	sum := sha256.Sum256([]byte(identity))
+
+	return hex.EncodeToString(sum[:])[:12]
 }
 
 // shortPkgName returns the last "/"-separated segment of pkg, which is the
@@ -460,7 +909,7 @@ func splitJSONTag(tag, fallback string) (string, bool) {
 
 // applyGoaiTag parses `goai:"..."` annotations, e.g.:
 //
-//	goai:"description=The album title;example=Greatest Hits;minLength=1;maxLength=200"
+//	goai:"description=The invoice title;example=Annual subscription;minLength=1;maxLength=200"
 //
 // Tokens are separated by ';'; key=value pairs by '='. Unknown keys are
 // silently ignored to keep the tag forward compatible.
@@ -470,9 +919,10 @@ func splitJSONTag(tag, fallback string) (string, bool) {
 //   - title             — schema title.
 //   - description, desc — schema description.
 //   - example           — example value parsed according to the schema type.
-//   - default           — default value (string).
+//   - default           — default value parsed according to the schema type.
 //   - format            — format hint (date-time, uuid, email, ...).
-//   - enum              — comma-separated allowed values.
+//   - enum              — comma-separated allowed values, each parsed according
+//     to the schema type; an empty value keeps the registered enum.
 //   - pattern           — regex constraint for strings.
 //   - minLength,
 //     maxLength         — string length bounds.
@@ -522,22 +972,24 @@ func applyGoaiTag(s *Schema, tag string) {
 			if value != "" {
 				prepareSchemaRefForSiblings(s)
 			}
-			s.Default = value
+			s.Default = parseSchemaExample(s, value)
 		case "format":
 			if value != "" {
 				prepareSchemaRefForSiblings(s)
 			}
 			s.Format = value
 		case "enum":
-			if value != "" {
-				prepareSchemaRefForSiblings(s)
+			if value == "" {
+				continue
 			}
+
+			prepareSchemaRefForSiblings(s)
 			if s._RegisteredEnum {
 				s.Enum, s._RegisteredEnum = nil, false
 			}
 
-			for _, v := range strings.Split(value, ",") {
-				s.Enum = append(s.Enum, strings.TrimSpace(v))
+			for v := range strings.SplitSeq(value, ",") {
+				s.Enum = append(s.Enum, parseSchemaExample(s, v))
 			}
 		case "nullable":
 			if parsed := boolFlag(value); parsed {
@@ -1074,6 +1526,8 @@ func schemaHasRefSiblings(s *Schema) bool {
 		len(s.Extensions) > 0
 }
 
+// parseSchemaExample converts the text of an example, default, or enum item by the schema type, keeping the raw text
+// when it does not parse as that type. The struct tag and docstring paths share it so both type values the same way.
 func parseSchemaExample(s *Schema, value string) any {
 	value = strings.TrimSpace(value)
 	if value == "" {

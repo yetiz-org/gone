@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,6 +32,9 @@ type ServerChannel struct {
 
 const ConnCtx = "conn"
 const ConnChCtx = "conn_ch"
+
+// ErrBindTwice is returned by a Bind of a ServerChannel that is already bound.
+var ErrBindTwice = errors.New("bind twice")
 
 func (c *ServerChannel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer c.panicCatch()
@@ -138,10 +140,15 @@ func (c *ServerChannel) _ReserveBody(w http.ResponseWriter, request *Request) (r
 	}
 }
 
+// panicCatch must be deferred directly so its recover sees the panic. It logs only the value's type and the
+// stack, since formatting the value could panic again and the value may carry input. ServeHTTP cannot tell
+// whether a response has started, so it re-panics http.ErrAbortHandler: net/http then closes the connection
+// without logging the value.
 func (c *ServerChannel) panicCatch() {
-	kkpanic.Call(func(r kkpanic.Caught) {
-		kklogger.ErrorJ("ghttp:ServerChannel.PanicCatch#panic_catch!panic", r.String())
-	})
+	if v := recover(); v != nil {
+		kklogger.ErrorJ("ghttp:ServerChannel.PanicCatch#panic_catch!panic", fmt.Sprintf("panic type: %T\n%s", v, kkpanic.CallStack()))
+		panic(http.ErrAbortHandler)
+	}
 }
 
 func (c *ServerChannel) UnsafeBind(localAddr net.Addr) (rtErr error) {
@@ -151,8 +158,9 @@ func (c *ServerChannel) UnsafeBind(localAddr net.Addr) (rtErr error) {
 	}
 
 	if c.active.Load() {
-		kklogger.ErrorJ("ghttp:ServerChannel.bind#bind!bind_twice", fmt.Sprintf("%s bind twice", c.Name))
-		os.Exit(1)
+		rtErr = fmt.Errorf("%s: %w", c.Name, ErrBindTwice)
+		kklogger.ErrorJ("ghttp:ServerChannel.bind#bind!bind_twice", rtErr.Error())
+		return rtErr
 	}
 
 	c.newChChan = make(chan *serverChannelAccept, channel.GetParamIntDefault(c, ParamAcceptWaitCount, 1024))

@@ -278,6 +278,11 @@ func (h *StaticFilesHandlerTask) _ParseRange(rangeHeader string, fileSize int64)
 	return ParseRange(rangeHeader, fileSize)
 }
 
+// Head answers as Get does; net/http sends no body for a HEAD request.
+func (h *StaticFilesHandlerTask) Head(ctx channel.HandlerContext, req *Request, resp *Response, params map[string]any) (rtErr ErrorResponse) {
+	return h.Get(ctx, req, resp, params)
+}
+
 type staticFileCacheEntity struct {
 	data         []byte
 	contentType  string

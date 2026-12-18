@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime/debug"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	kklogger "github.com/yetiz-org/goth-kklogger"
 )
 
 var _ErrOutputTooLarge = errors.New("gmcp: output exceeds its budget")
@@ -189,6 +191,23 @@ func (s *Server) _BudgetMiddleware(next mcp.MethodHandler) (handler mcp.MethodHa
 	type callBudgetKey struct{}
 
 	return func(ctx context.Context, method string, request mcp.Request) (result mcp.Result, rtErr error) {
+		// The SDK runs handlers and callbacks on its own goroutine without recovering, so a panic would end the process.
+		// Only this goroutine's stack is logged: formatting the panic value could panic again or expose its content.
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				kklogger.ErrorJ("gmcp:Server.BudgetMiddleware#handler!panic", map[string]any{"method": method, "stack": string(debug.Stack())})
+				failure := &_ToolError{_Category: _InternalError}
+				if method != "tools/call" {
+					result, rtErr = nil, failure
+					return
+				}
+
+				toolResult := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(failure._Public()._JSON())}}}
+				toolResult.SetError(failure)
+				result, rtErr = toolResult, nil
+			}
+		}()
+
 		if method == "tools/call" && ctx.Value(callBudgetKey{}) == nil {
 			select {
 			case s._InFlight <- struct{}{}:
@@ -199,6 +218,16 @@ func (s *Server) _BudgetMiddleware(next mcp.MethodHandler) (handler mcp.MethodHa
 				toolResult := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(failure._Public()._JSON())}}}
 				toolResult.SetError(failure)
 				return toolResult, nil
+			}
+		}
+
+		// A listen parks until the client cancels it, so its connection and goroutines are bounded apart from calls.
+		if method == "subscriptions/listen" {
+			select {
+			case s._Listening <- struct{}{}:
+				defer func() { <-s._Listening }()
+			default:
+				return nil, &_ToolError{_Category: _TemporarilyUnavailable}
 			}
 		}
 

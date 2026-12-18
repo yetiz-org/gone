@@ -264,6 +264,7 @@ func RunCLI(factory RouteFactory, opts RunOptions) {
 		OperationDocExtractor: opts.OperationDocExtractor,
 	})
 
+	_WriteDocumentWarnings(stderr, doc, map[string]bool{})
 	if doc.Components == nil {
 		doc.Components = NewComponents()
 	}
@@ -1025,6 +1026,7 @@ func _CanonicalOutputKey(path string) (key string) {
 
 func _RunConfigProfileJobs(stdout io.Writer, stderr io.Writer, cfg *Config, jobs []_ProfileJob, candidates []OperationCandidate, build BuildOptions, baseSpec []byte, concurrency int) (failed bool) {
 	workers := _CappedWorkerCount(concurrency, len(jobs))
+	warned := map[string]bool{}
 	if workers <= 1 {
 		for _, job := range jobs {
 			profile := _ProfileForJob(cfg, job.Name, baseSpec)
@@ -1034,6 +1036,7 @@ func _RunConfigProfileJobs(stdout io.Writer, stderr io.Writer, cfg *Config, jobs
 				return true
 			}
 
+			_WriteDocumentWarnings(stderr, doc, warned)
 			if err = _WriteGeneratedOutput(stdout, stderr, job.Output, body, doc, baseSpec); err != nil {
 				_WriteProfileError(stderr, job.Name, err)
 				return true
@@ -1058,6 +1061,7 @@ func _RunConfigProfileJobs(stdout io.Writer, stderr io.Writer, cfg *Config, jobs
 			return true
 		}
 
+		_WriteDocumentWarnings(stderr, result.Doc, warned)
 		if err := _WriteGeneratedOutput(stdout, stderr, result.Output, result.Body, result.Doc, baseSpec); err != nil {
 			_WriteProfileError(stderr, result.Name, err)
 
@@ -1074,6 +1078,21 @@ func _ProfileForJob(cfg *Config, name string, baseSpec []byte) (profile *Profile
 	}
 
 	return cfg.BuildProfile(name)
+}
+
+// _WriteDocumentWarnings prints each of doc's warnings not yet in printed, so a directive shared by several profiles
+// is reported once per run.
+func _WriteDocumentWarnings(stderr io.Writer, doc *Document, printed map[string]bool) {
+	if doc == nil {
+		return
+	}
+
+	for _, warning := range doc._Warnings {
+		if message := warning.Error(); !printed[message] {
+			printed[message] = true
+			fmt.Fprintln(stderr, message)
+		}
+	}
 }
 
 func _WriteProfileError(stderr io.Writer, name string, err error) {

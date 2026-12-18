@@ -201,7 +201,7 @@ func (h *SitemapHandlerTask) isExcludedPath(path string) bool {
 	return false
 }
 
-func (h *SitemapHandlerTask) resolveBaseURL(req *Request) string {
+func (h *SitemapHandlerTask) resolveBaseURL(req *Request) (baseURL string) {
 	if h.baseURL != "" {
 		return h.baseURL
 	}
@@ -209,13 +209,12 @@ func (h *SitemapHandlerTask) resolveBaseURL(req *Request) string {
 		return ""
 	}
 
-	scheme := req.Header().Get("X-Forwarded-Proto")
-	if scheme == "" {
-		if req.Request().TLS != nil {
-			scheme = "https"
-		} else {
-			scheme = "http"
-		}
+	// Only a trusted proxy may choose the scheme, else a requester could poison a cached sitemap.
+	scheme := "http"
+	if proto := req.Header().Get(httpheadername.XForwardedProto); req.forwarded && (strings.EqualFold(proto, "http") || strings.EqualFold(proto, "https")) {
+		scheme = strings.ToLower(proto)
+	} else if req.Request().TLS != nil {
+		scheme = "https"
 	}
 	return fmt.Sprintf("%s://%s", scheme, req.Host())
 }

@@ -60,7 +60,7 @@ func init() {
 	RegisterEnum(func() []_EnumTestKind { return []_EnumTestKind{"alpha", "beta"} })
 	RegisterEnum(func() []_EnumTestLevel { return []_EnumTestLevel{1, 2} })
 	RegisterEnum(func() []_EmptyEnumTestKind { return nil })
-	RegisterEnum(func() []enumfixture.Kind { return []enumfixture.Kind{"song", "album"} })
+	RegisterEnum(func() []enumfixture.Kind { return []enumfixture.Kind{"pending", "paid"} })
 	_CountedEnumTestValue.Store("one")
 	RegisterEnum(func() []_CountedEnumTestKind {
 		_CountedEnumTestCalls.Add(1)
@@ -103,7 +103,7 @@ type _EnumTestHolder struct {
 `)
 	doc, ok := _ParseOpenAPIDocCommentWithContext(`
 @goai.param query kind enumfixture.Kind required "Imported kind."
-@goai.param query narrowed enumfixture.Kind optional "Narrowed kind." enum=song
+@goai.param query narrowed enumfixture.Kind optional "Narrowed kind." enum=pending
 @goai.response 200 OK schemaType=_EnumTestHolder
 @goai.response 201 Created schemaType=enumfixture.Holder
 `, "Get", &_DocParseContext{_SchemaBuilder: builder})
@@ -116,9 +116,9 @@ type _EnumTestHolder struct {
 	}
 
 	require.Contains(t, params, "kind")
-	assert.Equal(t, []any{"song", "album"}, params["kind"].Schema.Enum)
+	assert.Equal(t, []any{"pending", "paid"}, params["kind"].Schema.Enum)
 	require.Contains(t, params, "narrowed")
-	assert.Equal(t, []any{"song"}, params["narrowed"].Schema.Enum, "an explicit option enum replaces the registered values")
+	assert.Equal(t, []any{"pending"}, params["narrowed"].Schema.Enum, "an explicit option enum replaces the registered values")
 
 	holder := doc.Schemas[strings.TrimPrefix(doc.Operation.Responses["200"].Content["application/json"].Schema.Ref, "#/components/schemas/")]
 	require.NotNil(t, holder)
@@ -126,12 +126,12 @@ type _EnumTestHolder struct {
 	assert.Equal(t, []any{"alpha", "beta"}, holder.Properties["optional"].Enum)
 	assert.Equal(t, []any{"alpha", "beta"}, holder.Properties["kinds"].Items.Enum)
 	assert.Equal(t, []any{"alpha"}, holder.Properties["narrowed"].Enum)
-	assert.Equal(t, []any{"song", "album"}, holder.Properties["imported"].Enum)
+	assert.Equal(t, []any{"pending", "paid"}, holder.Properties["imported"].Enum)
 
 	imported := doc.Schemas[strings.TrimPrefix(doc.Operation.Responses["201"].Content["application/json"].Schema.Ref, "#/components/schemas/")]
 	require.NotNil(t, imported)
-	assert.Equal(t, []any{"song", "album"}, imported.Properties["kind"].Enum)
-	assert.Equal(t, []any{"song", "album"}, imported.Properties["kinds"].Items.Enum)
+	assert.Equal(t, []any{"pending", "paid"}, imported.Properties["kind"].Enum)
+	assert.Equal(t, []any{"pending", "paid"}, imported.Properties["kinds"].Items.Enum)
 }
 
 func TestEmitYAMLFailsWhenRegisteredEnumHasNoValues(t *testing.T) {
@@ -215,4 +215,48 @@ func TestRegisterEnumRejectsInvalidRegistrations(t *testing.T) {
 	assert.Panics(t, func() { RegisterEnum[_UnregisteredEnumTestKind](nil) }, "nil source")
 	assert.Panics(t, func() { RegisterEnum(func() []string { return []string{"a"} }) }, "unnamed type")
 	assert.Panics(t, func() { RegisterEnum(func() []_EnumTestKind { return []_EnumTestKind{"again"} }) }, "duplicate registration")
+}
+
+func TestSchemaEnumAndDefaultOptionsFollowSchemaType(t *testing.T) {
+	type Holder struct {
+		Code  string        `json:"code" goai:"enum=001,true,null;default=007"`
+		Count int           `json:"count" goai:"enum=1,2;default=5"`
+		Ratio float64       `json:"ratio" goai:"enum=0.5,x;default=1.5"`
+		Flag  bool          `json:"flag" goai:"default=true"`
+		Kind  _EnumTestKind `json:"kind" goai:"enum="`
+	}
+
+	b := newSchemaBuilder(nil)
+	ref := b.build(reflect.TypeFor[Holder]())
+	require.NotNil(t, ref)
+	holder := b.components.Schemas[strings.TrimPrefix(ref.Ref, "#/components/schemas/")]
+	require.NotNil(t, holder)
+	assert.Equal(t, []any{"001", "true", "null"}, holder.Properties["code"].Enum)
+	assert.Equal(t, "007", holder.Properties["code"].Default)
+	assert.Equal(t, []any{int64(1), int64(2)}, holder.Properties["count"].Enum)
+	assert.Equal(t, int64(5), holder.Properties["count"].Default)
+	assert.Equal(t, []any{0.5, "x"}, holder.Properties["ratio"].Enum, "an unparsable item keeps its raw text")
+	assert.Equal(t, 1.5, holder.Properties["ratio"].Default)
+	assert.Equal(t, true, holder.Properties["flag"].Default)
+	assert.Equal(t, []any{"alpha", "beta"}, holder.Properties["kind"].Enum, "an empty tag enum keeps the registered values")
+
+	doc, ok := _ParseOpenAPIDocComment(`
+@goai.param query code string required "Code." enum=001,true,null default=007
+@goai.param query count integer optional "Count." enum=1,2 default=5
+@goai.param query flag boolean optional "Flag." default=true
+`, "Get")
+	require.True(t, ok)
+	params := map[string]*Parameter{}
+	for _, param := range doc.Operation.Parameters {
+		params[param.Name] = param
+	}
+
+	require.Contains(t, params, "code")
+	assert.Equal(t, []any{"001", "true", "null"}, params["code"].Schema.Enum)
+	assert.Equal(t, "007", params["code"].Schema.Default)
+	require.Contains(t, params, "count")
+	assert.Equal(t, []any{int64(1), int64(2)}, params["count"].Schema.Enum)
+	assert.Equal(t, int64(5), params["count"].Schema.Default)
+	require.Contains(t, params, "flag")
+	assert.Equal(t, true, params["flag"].Schema.Default)
 }

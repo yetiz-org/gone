@@ -68,6 +68,11 @@ type DefaultNetChannel struct {
 
 func (c *DefaultNetChannel) Init() (ch Channel) {
 	c.BufferSize = GetParamIntDefault(c, ParamReadBufferSize, 1024)
+	if c.BufferSize <= 0 {
+		// A zero-length read returns at once and a negative one panics the read loop.
+		c.BufferSize = 1024
+	}
+
 	c.ReadTimeout = time.Duration(GetParamIntDefault(c, ParamReadTimeout, 1000)) * time.Millisecond
 	c.WriteTimeout = time.Duration(GetParamIntDefault(c, ParamWriteTimeout, 100)) * time.Millisecond
 	idleDefault := int64(0)
@@ -239,12 +244,14 @@ func (c *DefaultNetChannel) UnsafeClose() (rtErr error) {
 	return c.UnsafeDisconnect()
 }
 
-func (c *DefaultNetChannel) UnsafeConnect(localAddr net.Addr, remoteAddr net.Addr) error {
+// UnsafeConnect dials remoteAddr from localAddr; a nil localAddr lets the system choose the local address.
+func (c *DefaultNetChannel) UnsafeConnect(localAddr net.Addr, remoteAddr net.Addr) (rtErr error) {
 	if remoteAddr == nil {
 		return ErrNilObject
 	}
 
-	if conn, err := net.Dial(remoteAddr.Network(), remoteAddr.String()); err != nil {
+	dialer := net.Dialer{LocalAddr: localAddr}
+	if conn, err := dialer.Dial(remoteAddr.Network(), remoteAddr.String()); err != nil {
 		return err
 	} else {
 		c.conn = WrapConn(conn)

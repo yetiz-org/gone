@@ -2,6 +2,7 @@ package channel
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"time"
 
@@ -32,6 +33,7 @@ type HandlerContext interface {
 	next() HandlerContext
 	setNext(prev HandlerContext) HandlerContext
 	deferErrorCaught()
+	_DeferOutboundCaught(future Future)
 	checkFuture(future Future) Future
 	handler() Handler
 	_Context() context.Context
@@ -109,64 +111,64 @@ func (c *wrapHandlerContext) FireErrorCaught(err error) HandlerContext {
 	return c
 }
 
-func (c *wrapHandlerContext) Write(obj any, future Future) Future {
-	future = c.checkFuture(future)
+func (c *wrapHandlerContext) Write(obj any, future Future) (rtFuture Future) {
+	rtFuture = c.checkFuture(future)
 	if c.prev() != nil {
-		defer c.prev().deferErrorCaught()
-		c.prev().handler().Write(_NewWrapHandlerContext(c._Context(), c.prev()), obj, future)
+		defer c.prev()._DeferOutboundCaught(rtFuture)
+		c.prev().handler().Write(_NewWrapHandlerContext(c._Context(), c.prev()), obj, rtFuture)
 	}
 
-	return future
+	return rtFuture
 }
 
-func (c *wrapHandlerContext) Bind(localAddr net.Addr, future Future) Future {
-	future = c.checkFuture(future)
+func (c *wrapHandlerContext) Bind(localAddr net.Addr, future Future) (rtFuture Future) {
+	rtFuture = c.checkFuture(future)
 	if c.prev() != nil {
-		defer c.prev().deferErrorCaught()
-		c.prev().handler().Bind(_NewWrapHandlerContext(c._Context(), c.prev()), localAddr, future)
+		defer c.prev()._DeferOutboundCaught(rtFuture)
+		c.prev().handler().Bind(_NewWrapHandlerContext(c._Context(), c.prev()), localAddr, rtFuture)
 	}
 
-	return future
+	return rtFuture
 }
 
-func (c *wrapHandlerContext) Close(future Future) Future {
-	future = c.checkFuture(future)
+func (c *wrapHandlerContext) Close(future Future) (rtFuture Future) {
+	rtFuture = c.checkFuture(future)
 	if c.prev() != nil {
-		defer c.prev().deferErrorCaught()
-		c.prev().handler().Close(_NewWrapHandlerContext(c._Context(), c.prev()), future)
+		defer c.prev()._DeferOutboundCaught(rtFuture)
+		c.prev().handler().Close(_NewWrapHandlerContext(c._Context(), c.prev()), rtFuture)
 	}
 
-	return future
+	return rtFuture
 }
 
-func (c *wrapHandlerContext) Connect(localAddr net.Addr, remoteAddr net.Addr, future Future) Future {
-	future = c.checkFuture(future)
+func (c *wrapHandlerContext) Connect(localAddr net.Addr, remoteAddr net.Addr, future Future) (rtFuture Future) {
+	rtFuture = c.checkFuture(future)
 	if c.prev() != nil {
-		defer c.prev().deferErrorCaught()
-		c.prev().handler().Connect(_NewWrapHandlerContext(c._Context(), c.prev()), localAddr, remoteAddr, future)
+		defer c.prev()._DeferOutboundCaught(rtFuture)
+		c.prev().handler().Connect(_NewWrapHandlerContext(c._Context(), c.prev()), localAddr, remoteAddr, rtFuture)
 	}
 
-	return future
+	return rtFuture
 }
 
-func (c *wrapHandlerContext) Disconnect(future Future) Future {
-	future = c.checkFuture(future)
+func (c *wrapHandlerContext) Disconnect(future Future) (rtFuture Future) {
+	rtFuture = c.checkFuture(future)
 	if c.prev() != nil {
-		defer c.prev().deferErrorCaught()
-		c.prev().handler().Disconnect(_NewWrapHandlerContext(c._Context(), c.prev()), future)
+		defer c.prev()._DeferOutboundCaught(rtFuture)
+		c.prev().handler().Disconnect(_NewWrapHandlerContext(c._Context(), c.prev()), rtFuture)
 	}
 
-	return future
+	return rtFuture
 }
 
-func (c *wrapHandlerContext) Deregister(future Future) Future {
-	future = c.checkFuture(future)
+func (c *wrapHandlerContext) Deregister(future Future) (rtFuture Future) {
+	rtFuture = c.checkFuture(future)
 	if c.next() != nil {
-		defer c.next().deferErrorCaught()
-		c.next().handler().Deregister(_NewWrapHandlerContext(c._Context(), c.next()), future)
+		defer c.next()._DeferOutboundCaught(rtFuture)
+		c.next().handler().Deregister(_NewWrapHandlerContext(c._Context(), c.next()), rtFuture)
 	}
 
-	return future
+	return rtFuture
 }
 
 func (c *wrapHandlerContext) Deadline() (deadline time.Time, ok bool) {
@@ -348,64 +350,64 @@ func (c *DefaultHandlerContext) FireErrorCaught(err error) HandlerContext {
 	return c
 }
 
-func (c *DefaultHandlerContext) Write(obj any, future Future) Future {
-	future = c.checkFuture(future)
+func (c *DefaultHandlerContext) Write(obj any, future Future) (rtFuture Future) {
+	rtFuture = c.checkFuture(future)
 	if c.prev() != nil {
-		defer c.prev().deferErrorCaught()
-		c.prev().handler().Write(_NewWrapHandlerContext(c._Context(), c.prev()), obj, future)
+		defer c.prev()._DeferOutboundCaught(rtFuture)
+		c.prev().handler().Write(_NewWrapHandlerContext(c._Context(), c.prev()), obj, rtFuture)
 	}
 
-	return future
+	return rtFuture
 }
 
-func (c *DefaultHandlerContext) Bind(localAddr net.Addr, future Future) Future {
-	future = c.checkFuture(future)
+func (c *DefaultHandlerContext) Bind(localAddr net.Addr, future Future) (rtFuture Future) {
+	rtFuture = c.checkFuture(future)
 	if c.prev() != nil {
-		defer c.prev().deferErrorCaught()
-		c.prev().handler().Bind(_NewWrapHandlerContext(c._Context(), c.prev()), localAddr, future)
+		defer c.prev()._DeferOutboundCaught(rtFuture)
+		c.prev().handler().Bind(_NewWrapHandlerContext(c._Context(), c.prev()), localAddr, rtFuture)
 	}
 
-	return future
+	return rtFuture
 }
 
-func (c *DefaultHandlerContext) Close(future Future) Future {
-	future = c.checkFuture(future)
+func (c *DefaultHandlerContext) Close(future Future) (rtFuture Future) {
+	rtFuture = c.checkFuture(future)
 	if c.prev() != nil {
-		defer c.prev().deferErrorCaught()
-		c.prev().handler().Close(_NewWrapHandlerContext(c._Context(), c.prev()), future)
+		defer c.prev()._DeferOutboundCaught(rtFuture)
+		c.prev().handler().Close(_NewWrapHandlerContext(c._Context(), c.prev()), rtFuture)
 	}
 
-	return future
+	return rtFuture
 }
 
-func (c *DefaultHandlerContext) Connect(localAddr net.Addr, remoteAddr net.Addr, future Future) Future {
-	future = c.checkFuture(future)
+func (c *DefaultHandlerContext) Connect(localAddr net.Addr, remoteAddr net.Addr, future Future) (rtFuture Future) {
+	rtFuture = c.checkFuture(future)
 	if c.prev() != nil {
-		defer c.prev().deferErrorCaught()
-		c.prev().handler().Connect(_NewWrapHandlerContext(c._Context(), c.prev()), localAddr, remoteAddr, future)
+		defer c.prev()._DeferOutboundCaught(rtFuture)
+		c.prev().handler().Connect(_NewWrapHandlerContext(c._Context(), c.prev()), localAddr, remoteAddr, rtFuture)
 	}
 
-	return future
+	return rtFuture
 }
 
-func (c *DefaultHandlerContext) Disconnect(future Future) Future {
-	future = c.checkFuture(future)
+func (c *DefaultHandlerContext) Disconnect(future Future) (rtFuture Future) {
+	rtFuture = c.checkFuture(future)
 	if c.prev() != nil {
-		defer c.prev().deferErrorCaught()
-		c.prev().handler().Disconnect(_NewWrapHandlerContext(c._Context(), c.prev()), future)
+		defer c.prev()._DeferOutboundCaught(rtFuture)
+		c.prev().handler().Disconnect(_NewWrapHandlerContext(c._Context(), c.prev()), rtFuture)
 	}
 
-	return future
+	return rtFuture
 }
 
-func (c *DefaultHandlerContext) Deregister(future Future) Future {
-	future = c.checkFuture(future)
+func (c *DefaultHandlerContext) Deregister(future Future) (rtFuture Future) {
+	rtFuture = c.checkFuture(future)
 	if c.next() != nil {
-		defer c.next().deferErrorCaught()
-		c.next().handler().Deregister(_NewWrapHandlerContext(c._Context(), c.next()), future)
+		defer c.next()._DeferOutboundCaught(rtFuture)
+		c.next().handler().Deregister(_NewWrapHandlerContext(c._Context(), c.next()), rtFuture)
 	}
 
-	return future
+	return rtFuture
 }
 
 func (c *DefaultHandlerContext) prev() HandlerContext {
@@ -426,6 +428,18 @@ func (c *DefaultHandlerContext) checkFuture(future Future) Future {
 	}
 
 	return future
+}
+
+// _DeferOutboundCaught is deferErrorCaught for an outbound operation. It first fails the operation's future, which
+// the panicking handler can no longer settle, so a later step cannot leave it unsettled. The error names only the
+// panic value's type: formatting the value could panic again, and the value may carry input.
+func (c *DefaultHandlerContext) _DeferOutboundCaught(future Future) {
+	if v := recover(); v != nil {
+		caught := kkpanic.Convert(fmt.Sprintf("channel: outbound handler panicked with %T", v))
+		future.Completable().Fail(caught)
+		kklogger.ErrorJ("channel:HandlerContext.ErrorCaught#error_caught!error", caught.Error())
+		c.handler().ErrorCaught(c, caught)
+	}
 }
 
 type LogStruct struct {

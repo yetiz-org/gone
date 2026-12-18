@@ -77,8 +77,8 @@ type MessageBuilder interface {
 	Text(msg string) *DefaultMessage
 	Binary(msg []byte) *DefaultMessage
 	Close(msg []byte, closeCode CloseCode) *CloseMessage
-	Ping(msg []byte, deadline time.Time) *PingMessage
-	Pong(msg []byte, deadline time.Time) *PongMessage
+	Ping(msg []byte, deadline *time.Time) *PingMessage
+	Pong(msg []byte, deadline *time.Time) *PongMessage
 }
 
 type DefaultMessageBuilder struct{}
@@ -126,3 +126,5 @@ func (b *DefaultMessageBuilder) Pong(msg []byte, deadline *time.Time) *PongMessa
 		},
 	}
 }
+
+var _ MessageBuilder = (*DefaultMessageBuilder)(nil)

@@ -332,7 +332,7 @@ func (r *_Route) _Forward(ctx context.Context, binding Binding, output any) (rtE
 			return nil
 		}
 
-		if err := json.Unmarshal(raw, output); err != nil {
+		if err := json.Unmarshal(raw, output, jsonv1.DefaultOptionsV1()); err != nil {
 			kklogger.ErrorJ("gmcp:Route.Forward#response!decode_failed", map[string]any{"tool": r._Name, "error": err.Error()})
 			return &_ToolError{_Category: _InternalError}
 		}

@@ -18,12 +18,14 @@ import (
 //   - `tags`: union — every tag in `existing` is kept in its original order,
 //     then any tag in `generated` whose name is missing from `existing` is
 //     appended.
-//   - `paths`: per-path union — every path in `existing` is kept verbatim
-//     (including hand-curated descriptions, parameters, examples, $refs).
-//     Any path present in `generated` but missing from `existing` is
-//     appended at the end of the paths map, so routes discovered in source
-//     code surface in the spec automatically without disturbing the
-//     hand-tuned prose for existing routes.
+//   - `paths`: per-path, then per-method union — every operation and
+//     path-level field in `existing` is kept verbatim (including
+//     hand-curated descriptions, parameters, examples, $refs). Any path
+//     present in `generated` but missing from `existing` is appended at the
+//     end of the paths map, and any generated operation whose method an
+//     existing path lacks is appended to that path, so routes discovered in
+//     source code surface in the spec automatically without disturbing the
+//     hand-tuned prose for existing operations.
 //   - `components.*`: per-name union for every sub-map defined by
 //     OpenAPI 3.0.3 — schemas, responses, parameters, examples,
 //     requestBodies, headers, securitySchemes, links, callbacks.
@@ -213,7 +215,8 @@ func mappingKeys(n *yaml.Node) map[string]bool {
 }
 
 // mergePaths appends every path in the generated paths map that is not
-// already present in the existing paths map, and fills in the
+// already present in the existing paths map, appends generated operations
+// whose method an existing path item lacks, and fills in the
 // auto-detected security requirement on existing operations that did not
 // declare one. Hand-tuned content (summary, description, examples, etc.)
 // is left untouched.
@@ -252,6 +255,7 @@ func mergePaths(existingRoot, generatedRoot *yaml.Node) {
 		generatedPathItem := generatedPaths.Content[i+1]
 		if existingItem, ok := existingPathByKey[key]; ok {
 			fillOperationSecurity(existingItem, generatedPathItem)
+			_AppendMissingOperations(existingItem, generatedPathItem)
 
 			continue
 		}
@@ -260,6 +264,12 @@ func mergePaths(existingRoot, generatedRoot *yaml.Node) {
 			generatedPaths.Content[i],
 			generatedPathItem)
 	}
+}
+
+// _HTTPVerbKeys holds the path item keys that hold operations, mirroring the PathItem fields.
+var _HTTPVerbKeys = map[string]struct{}{
+	"get": {}, "put": {}, "post": {}, "delete": {},
+	"options": {}, "head": {}, "patch": {}, "trace": {},
 }
 
 // fillOperationSecurity copies the generated security node onto each
@@ -278,15 +288,10 @@ func fillOperationSecurity(existingItem, generatedItem *yaml.Node) {
 		return
 	}
 
-	httpVerbs := map[string]struct{}{
-		"get": {}, "put": {}, "post": {}, "delete": {},
-		"options": {}, "head": {}, "patch": {}, "trace": {},
-	}
-
 	generatedOps := map[string]*yaml.Node{}
 	for i := 0; i+1 < len(generatedItem.Content); i += 2 {
 		key := generatedItem.Content[i].Value
-		if _, ok := httpVerbs[key]; !ok {
+		if _, ok := _HTTPVerbKeys[key]; !ok {
 			continue
 		}
 
@@ -295,7 +300,7 @@ func fillOperationSecurity(existingItem, generatedItem *yaml.Node) {
 
 	for i := 0; i+1 < len(existingItem.Content); i += 2 {
 		key := existingItem.Content[i].Value
-		if _, ok := httpVerbs[key]; !ok {
+		if _, ok := _HTTPVerbKeys[key]; !ok {
 			continue
 		}
 
@@ -326,6 +331,24 @@ func fillOperationSecurity(existingItem, generatedItem *yaml.Node) {
 		}
 
 		mappingSet(existingOp, &yaml.Node{Kind: yaml.ScalarNode, Value: "security"}, generatedSecurity)
+	}
+}
+
+// _AppendMissingOperations appends each generated operation whose method the existing path item lacks, so a method
+// added to a documented path still reaches the output; operations the existing item documents stay as they are.
+func _AppendMissingOperations(existingItem, generatedItem *yaml.Node) {
+	if existingItem == nil || generatedItem == nil || existingItem.Kind != yaml.MappingNode || generatedItem.Kind != yaml.MappingNode {
+		return
+	}
+
+	existingKeys := mappingKeys(existingItem)
+	for i := 0; i+1 < len(generatedItem.Content); i += 2 {
+		key := generatedItem.Content[i].Value
+		if _, ok := _HTTPVerbKeys[key]; !ok || existingKeys[key] {
+			continue
+		}
+
+		existingItem.Content = append(existingItem.Content, generatedItem.Content[i], generatedItem.Content[i+1])
 	}
 }
 

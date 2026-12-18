@@ -1,9 +1,6 @@
 package goai
 
-import (
-	"errors"
-	"slices"
-)
+import "errors"
 
 // This file models every Object defined by the OpenAPI Specification 3.0.3.
 //
@@ -35,6 +32,9 @@ type Document struct {
 	// _Errors collects problems found while building the document, such as a registered enum without values or an
 	// unknown docstring fragment; EmitYAML refuses to emit a document that has any.
 	_Errors []error
+
+	// _Warnings collects docstring directives that were skipped as unknown or malformed; they never block emission.
+	_Warnings []error
 }
 
 // Err reports the problems found while building doc, joined into one error, or nil when there are none. Documents
@@ -48,15 +48,38 @@ func (doc *Document) Err() (err error) {
 	return errors.Join(doc._Errors...)
 }
 
+// Warnings reports the docstring directives that Build skipped as unknown or malformed, joined into one error, or
+// nil when there are none. Unlike Err they never block emission. Each warning names the handler method, the
+// directive kind when it is known, and a reason, but never the directive's text, which may hold example values.
+func (doc *Document) Warnings() (err error) {
+	if doc == nil {
+		return nil
+	}
+
+	return errors.Join(doc._Warnings...)
+}
+
 // _AppendUniqueErrors appends each error in more whose message is not yet in errs, so one problem reported by many
 // schemas or operations appears once.
 func _AppendUniqueErrors(errs []error, more ...error) (merged []error) {
+	seen := make(map[string]bool, len(errs))
+	for _, err := range errs {
+		seen[err.Error()] = true
+	}
+
+	return _AppendUniqueErrorsSeen(errs, seen, more...)
+}
+
+// _AppendUniqueErrorsSeen is _AppendUniqueErrors for a loop that keeps seen, the set of messages in errs, alongside
+// errs, so each append checks the set instead of scanning errs and many distinct errors stay linear.
+func _AppendUniqueErrorsSeen(errs []error, seen map[string]bool, more ...error) (merged []error) {
 	merged = errs
 	for _, err := range more {
-		if err == nil || slices.ContainsFunc(merged, func(existing error) bool { return existing.Error() == err.Error() }) {
+		if err == nil || seen[err.Error()] {
 			continue
 		}
 
+		seen[err.Error()] = true
 		merged = append(merged, err)
 	}
 
@@ -222,6 +245,18 @@ type MediaType struct {
 	Examples   map[string]*Example  `yaml:"examples,omitempty"`
 	Encoding   map[string]*Encoding `yaml:"encoding,omitempty"`
 	Extensions map[string]any       `yaml:",inline,omitempty"`
+}
+
+// MarshalYAML drops Example when Examples is non-empty, because OAS 3.0.3 makes the two mutually exclusive and
+// they reach one media type from several sources (Spec options, docstrings, response specs).
+func (m MediaType) MarshalYAML() (out any, rtErr error) {
+	type _MediaTypeFields MediaType
+	fields := _MediaTypeFields(m)
+	if len(fields.Examples) > 0 {
+		fields.Example = nil
+	}
+
+	return fields, nil
 }
 
 // Encoding describes a single multipart/form-encoded property.
@@ -431,6 +466,6 @@ type OAuthFlow struct {
 	AuthorizationURL string            `yaml:"authorizationUrl,omitempty"`
 	TokenURL         string            `yaml:"tokenUrl,omitempty"`
 	RefreshURL       string            `yaml:"refreshUrl,omitempty"`
-	Scopes           map[string]string `yaml:"scopes,omitempty"`
+	Scopes           map[string]string `yaml:"scopes"` // required by OpenAPI, so an empty map emits {}
 	Extensions       map[string]any    `yaml:",inline,omitempty"`
 }

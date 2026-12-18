@@ -65,3 +65,44 @@ func TestMerge3WayInvalidOverridesReturnError(t *testing.T) {
 
 	require.Error(t, err)
 }
+
+func TestMerge3WayAddsNewOperationsUnderExistingPath(t *testing.T) {
+	generated := []byte(`
+openapi: 3.0.3
+info:
+  title: Generated
+  version: 1.0.0
+paths:
+  /x:
+    get:
+      summary: Generated get
+      security:
+        - AppToken: []
+    post:
+      summary: Generated post
+`)
+	existing := []byte(`
+openapi: 3.0.3
+info:
+  title: Existing
+  version: 1.0.0
+paths:
+  /x:
+    summary: Curated path
+    get:
+      summary: Curated get
+`)
+
+	got, err := Merge3Way(generated, existing, nil)
+	require.NoError(t, err)
+
+	var doc map[string]any
+	require.NoError(t, yaml.Unmarshal(got, &doc))
+	item := doc["paths"].(map[string]any)["/x"].(map[string]any)
+	require.Equal(t, "Curated path", item["summary"])
+	get := item["get"].(map[string]any)
+	require.Equal(t, "Curated get", get["summary"])
+	require.Contains(t, get, "security")
+	require.Contains(t, item, "post")
+	require.Equal(t, "Generated post", item["post"].(map[string]any)["summary"])
+}

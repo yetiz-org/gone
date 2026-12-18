@@ -687,7 +687,7 @@ func TestRealWorldScenario(t *testing.T) {
 	route.SetEndpoint("/api/v1/health", newMockHandler("health"))
 	route.SetEndpoint("/api/v1/tokeninfo", newMockHandler("tokeninfo"), newMockAcceptance("checkAuth"))
 
-	route.SetEndpoint("/api/v1/album_preview", newMockHandler("albumPreview"))
+	route.SetEndpoint("/api/v1/invoice_preview", newMockHandler("invoicePreview"))
 
 	route.SetGroup("/api/v1/auth")
 	route.SetEndpoint("/api/v1/auth/challenge", newMockHandler("challenge"))
@@ -2264,35 +2264,35 @@ func TestGetID_ColonSyntax(t *testing.T) {
 	handler := &DefaultHandlerTask{}
 
 	// Set up endpoint with colon syntax
-	route.SetEndpoint("/api/v1/organizations/:org_id/albums/:album_id/songs", nil)
+	route.SetEndpoint("/api/v1/organizations/:org_id/invoices/:invoice_id/items", nil)
 
 	t.Run("ColonSyntax_FullPath", func(t *testing.T) {
-		_, params, _ := route.RouteNode("/api/v1/organizations/org123/albums/album456/songs/song789")
+		_, params, _ := route.RouteNode("/api/v1/organizations/org123/invoices/invoice456/items/item789")
 
 		// Test GetID with colon syntax params
 		if id := handler.GetID("org_id", params); id != "org123" {
 			t.Errorf("GetID(\"org_id\") = %q, want \"org123\"", id)
 		}
-		if id := handler.GetID("album_id", params); id != "album456" {
-			t.Errorf("GetID(\"album_id\") = %q, want \"album456\"", id)
+		if id := handler.GetID("invoice_id", params); id != "invoice456" {
+			t.Errorf("GetID(\"invoice_id\") = %q, want \"invoice456\"", id)
 		}
-		// songs uses default format since no custom ID specified
-		if id := handler.GetID("songs_id", params); id != "song789" {
-			t.Errorf("GetID(\"songs_id\") = %q, want \"song789\"", id)
+		// items uses default format since no custom ID specified
+		if id := handler.GetID("items_id", params); id != "item789" {
+			t.Errorf("GetID(\"items_id\") = %q, want \"item789\"", id)
 		}
-		if id := handler.GetID("songs", params); id != "song789" {
-			t.Errorf("GetID(\"songs\") = %q, want \"song789\"", id)
+		if id := handler.GetID("items", params); id != "item789" {
+			t.Errorf("GetID(\"items\") = %q, want \"item789\"", id)
 		}
 	})
 
 	t.Run("ColonSyntax_IntermediatePath", func(t *testing.T) {
-		_, params, _ := route.RouteNode("/api/v1/organizations/org123/albums/album456/songs")
+		_, params, _ := route.RouteNode("/api/v1/organizations/org123/invoices/invoice456/items")
 
 		if id := handler.GetID("org_id", params); id != "org123" {
 			t.Errorf("GetID(\"org_id\") = %q, want \"org123\"", id)
 		}
-		if id := handler.GetID("album_id", params); id != "album456" {
-			t.Errorf("GetID(\"album_id\") = %q, want \"album456\"", id)
+		if id := handler.GetID("invoice_id", params); id != "invoice456" {
+			t.Errorf("GetID(\"invoice_id\") = %q, want \"invoice456\"", id)
 		}
 	})
 }
@@ -2303,35 +2303,35 @@ func TestGetID_BraceSyntax(t *testing.T) {
 	handler := &DefaultHandlerTask{}
 
 	// Set up endpoint with brace syntax
-	route.SetEndpoint("/api/v1/organizations/{organizations_id}/albums/{albums_id}/songs", nil)
+	route.SetEndpoint("/api/v1/organizations/{organizations_id}/invoices/{invoices_id}/items", nil)
 
 	t.Run("BraceSyntax_FullPath", func(t *testing.T) {
-		_, params, _ := route.RouteNode("/api/v1/organizations/org123/albums/album456/songs/song789")
+		_, params, _ := route.RouteNode("/api/v1/organizations/org123/invoices/invoice456/items/item789")
 
 		// Test GetID with brace syntax params - must use exact param name
 		if id := handler.GetID("organizations_id", params); id != "org123" {
 			t.Errorf("GetID(\"organizations_id\") = %q, want \"org123\"", id)
 		}
-		if id := handler.GetID("albums_id", params); id != "album456" {
-			t.Errorf("GetID(\"albums_id\") = %q, want \"album456\"", id)
+		if id := handler.GetID("invoices_id", params); id != "invoice456" {
+			t.Errorf("GetID(\"invoices_id\") = %q, want \"invoice456\"", id)
 		}
-		// songs uses default format
-		if id := handler.GetID("songs_id", params); id != "song789" {
-			t.Errorf("GetID(\"songs_id\") = %q, want \"song789\"", id)
+		// items uses default format
+		if id := handler.GetID("items_id", params); id != "item789" {
+			t.Errorf("GetID(\"items_id\") = %q, want \"item789\"", id)
 		}
-		if id := handler.GetID("songs", params); id != "song789" {
-			t.Errorf("GetID(\"songs\") = %q, want \"song789\"", id)
+		if id := handler.GetID("items", params); id != "item789" {
+			t.Errorf("GetID(\"items\") = %q, want \"item789\"", id)
 		}
 	})
 
 	t.Run("BraceSyntax_IntermediatePath", func(t *testing.T) {
-		_, params, _ := route.RouteNode("/api/v1/organizations/org123/albums/album456/songs")
+		_, params, _ := route.RouteNode("/api/v1/organizations/org123/invoices/invoice456/items")
 
 		if id := handler.GetID("organizations_id", params); id != "org123" {
 			t.Errorf("GetID(\"organizations_id\") = %q, want \"org123\"", id)
 		}
-		if id := handler.GetID("albums_id", params); id != "album456" {
-			t.Errorf("GetID(\"albums_id\") = %q, want \"album456\"", id)
+		if id := handler.GetID("invoices_id", params); id != "invoice456" {
+			t.Errorf("GetID(\"invoices_id\") = %q, want \"invoice456\"", id)
 		}
 	})
 }
@@ -2342,9 +2342,9 @@ func TestGetID_MixedSyntax(t *testing.T) {
 	handler := &DefaultHandlerTask{}
 
 	// Mix both syntaxes in same endpoint
-	route.SetEndpoint("/api/v1/organizations/:org_id/albums/{albums_id}/songs", nil)
+	route.SetEndpoint("/api/v1/organizations/:org_id/invoices/{invoices_id}/items", nil)
 
-	_, params, _ := route.RouteNode("/api/v1/organizations/org123/albums/album456/songs/song789")
+	_, params, _ := route.RouteNode("/api/v1/organizations/org123/invoices/invoice456/items/item789")
 
 	// Colon syntax param
 	if id := handler.GetID("org_id", params); id != "org123" {
@@ -2352,13 +2352,13 @@ func TestGetID_MixedSyntax(t *testing.T) {
 	}
 
 	// Brace syntax param
-	if id := handler.GetID("albums_id", params); id != "album456" {
-		t.Errorf("GetID(\"albums_id\") = %q, want \"album456\"", id)
+	if id := handler.GetID("invoices_id", params); id != "invoice456" {
+		t.Errorf("GetID(\"invoices_id\") = %q, want \"invoice456\"", id)
 	}
 
-	// Default format for songs
-	if id := handler.GetID("songs_id", params); id != "song789" {
-		t.Errorf("GetID(\"songs_id\") = %q, want \"song789\"", id)
+	// Default format for items
+	if id := handler.GetID("items_id", params); id != "item789" {
+		t.Errorf("GetID(\"items_id\") = %q, want \"item789\"", id)
 	}
 }
 
@@ -2369,20 +2369,20 @@ func TestGetID_DefaultFormat(t *testing.T) {
 
 	// Default format requires each endpoint level to be defined
 	route.SetEndpoint("/api/v1/organizations", nil)
-	route.SetEndpoint("/api/v1/organizations/albums", nil)
-	route.SetEndpoint("/api/v1/organizations/albums/songs", nil)
+	route.SetEndpoint("/api/v1/organizations/invoices", nil)
+	route.SetEndpoint("/api/v1/organizations/invoices/items", nil)
 
-	_, params, _ := route.RouteNode("/api/v1/organizations/org123/albums/album456/songs/song789")
+	_, params, _ := route.RouteNode("/api/v1/organizations/org123/invoices/invoice456/items/item789")
 
 	// All use default format: [gone-http]node_id
 	if id := handler.GetID("organizations", params); id != "org123" {
 		t.Errorf("GetID(\"organizations\") = %q, want \"org123\"", id)
 	}
-	if id := handler.GetID("albums", params); id != "album456" {
-		t.Errorf("GetID(\"albums\") = %q, want \"album456\"", id)
+	if id := handler.GetID("invoices", params); id != "invoice456" {
+		t.Errorf("GetID(\"invoices\") = %q, want \"invoice456\"", id)
 	}
-	if id := handler.GetID("songs", params); id != "song789" {
-		t.Errorf("GetID(\"songs\") = %q, want \"song789\"", id)
+	if id := handler.GetID("items", params); id != "item789" {
+		t.Errorf("GetID(\"items\") = %q, want \"item789\"", id)
 	}
 }
 

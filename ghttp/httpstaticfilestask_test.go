@@ -648,6 +648,27 @@ func TestStaticFilesHandlerTask_FullHTTPServerClient_Integration(t *testing.T) {
 		t.Logf("✓ Data integrity verified: reconstructed %d bytes from %d chunks",
 			len(reconstructed), len(chunks))
 	})
+
+	// HEAD answers with GET's status and headers and no body.
+	t.Run("Full HTTP: HEAD", func(t *testing.T) {
+		for _, tt := range []struct {
+			_Path   string
+			_Status int
+			_Length string
+		}{{"/test1.txt", 200, "1000"}, {"/nonexistent.txt", 404, ""}} {
+			resp, err := client.Head(baseURL + tt._Path)
+			require.NoError(t, err, tt._Path)
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			require.NoError(t, err, tt._Path)
+			assert.Equal(t, tt._Status, resp.StatusCode, tt._Path)
+			assert.Empty(t, body, tt._Path)
+			if tt._Length != "" {
+				assert.Equal(t, tt._Length, resp.Header.Get("Content-Length"), tt._Path)
+				assert.NotEmpty(t, resp.Header.Get("Content-Type"), tt._Path)
+			}
+		}
+	})
 }
 
 // TestStaticFilesHandlerTask_GoneHTTPServerClient_Integration performs REAL Gone HTTP server/client testing

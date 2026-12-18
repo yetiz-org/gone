@@ -20,6 +20,7 @@ type Client struct {
 	ch            channel.Channel
 	mu            sync.RWMutex
 	close         atomic.Bool
+	_Retry        atomic.Bool // set when AutoReconnect asks to redial after a dial failed
 }
 
 // NewClient creates a new simple UDP client with the specified handler
@@ -30,9 +31,10 @@ func NewClient(handler channel.Handler) *Client {
 }
 
 // Start initializes and starts the UDP client connection
-func (c *Client) Start(remoteAddr net.Addr) channel.Channel {
+func (c *Client) Start(remoteAddr net.Addr) (started channel.Channel) {
 	c.bootstrap = channel.NewBootstrap()
 	c.bootstrap.ChannelType(&gudp.Channel{})
+	c.bootstrap.SetParams(channel.ParamReadBufferSize, _ReadBufferSize)
 	c.bootstrap.Handler(channel.NewInitializer(func(ch channel.Channel) {
 		ch.Pipeline().AddLast("SIMPLE_CODEC", NewSimpleCodec())
 		ch.Pipeline().AddLast("RECONNECT", &connectionHandler{client: c})
@@ -49,7 +51,17 @@ func (c *Client) start() (ch channel.Channel) {
 		return nil // Return nil if bootstrap is not initialized
 	}
 	previous := c.Channel()
-	ch = c.bootstrap.Connect(nil, c.remoteAddr).Sync().Channel()
+
+	// A failed dial fires Unregistered, whose handler asks AutoReconnect and marks the retry before the connect future
+	// fails; redialing here keeps one goroutine. A connect that fails before dialing fires nothing and is not retried.
+	for {
+		c._Retry.Store(false)
+		ch = c.bootstrap.Connect(nil, c.remoteAddr).Sync().Channel()
+		if ch != nil || c.close.Load() || !c._Retry.Load() {
+			break
+		}
+	}
+
 	if ch == nil {
 		c.mu.Lock()
 		if c.ch == previous {
@@ -96,20 +108,32 @@ func failedFuture(err error) channel.Future {
 // connectionHandler handles UDP connection lifecycle events
 type connectionHandler struct {
 	channel.DefaultHandler
-	client *Client
+	client  *Client
+	_Active atomic.Bool // a channel that connected reconnects itself when it closes; a failed dial leaves it to start
 }
 
 // Unregistered handles UDP connection cleanup and reconnection logic
 func (h *connectionHandler) Unregistered(ctx channel.HandlerContext) {
 	if !h.client.close.Load() && h.client.AutoReconnect != nil {
-		if h.client.AutoReconnect() {
-			h.client.start()
-		} else {
+		switch {
+		case !h.client.AutoReconnect():
 			h.client.close.Store(true)
+		case h.client.close.Load():
+			// AutoReconnect disconnected the client, so neither branch below may connect again.
+		case h._Active.Load():
+			h.client.start()
+		default:
+			h.client._Retry.Store(true)
 		}
 	}
 
 	ctx.FireUnregistered()
+}
+
+// Active records that the channel connected, so its close reconnects.
+func (h *connectionHandler) Active(ctx channel.HandlerContext) {
+	h._Active.Store(true)
+	ctx.FireActive()
 }
 
 // clientHandlerAdapter adapts user handlers to the UDP client framework

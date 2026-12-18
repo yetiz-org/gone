@@ -205,6 +205,10 @@ func (m *MockHandlerContext) handler() Handler {
 	return args.Get(0).(Handler)
 }
 
+func (m *MockHandlerContext) _DeferOutboundCaught(future Future) {
+	m.Called(future)
+}
+
 // Ensure MockHandlerContext implements HandlerContext interface
 var _ HandlerContext = (*MockHandlerContext)(nil)
 

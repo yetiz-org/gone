@@ -76,19 +76,24 @@ func (s Selector) match(path string, packagePath string, declaredProfiles []stri
 }
 
 // Matches returns true when the candidate should appear in this profile's
-// output. declaredProfiles supplies the values produced by ProfileScope or
-// the BuiltinClassify result, so explicit profile declarations are
-// respected. operationTags supplies the OpenAPI tags attached to this
-// operation, so tag-based selectors work as the README documents.
-func (p *Profile) Matches(c OperationCandidate, declaredProfiles, operationTags []string) bool {
+// output. declaredProfiles are treated as ProfileScope declarations: one
+// naming this profile admits the candidate without matching Include, so
+// pass a classifier result only when it should have that effect (Build
+// passes classifier results to selectors only). operationTags supplies the
+// OpenAPI tags attached to this operation, so tag-based selectors work as
+// the README documents.
+func (p *Profile) Matches(c OperationCandidate, declaredProfiles, operationTags []string) (ok bool) {
 	if p == nil {
 		return true
 	}
 
-	return p.matches(c.Path, handlerPackagePath(c.Handler), declaredProfiles, operationTags)
+	return p.matches(c.Path, handlerPackagePath(c.Handler), declaredProfiles, declaredProfiles, operationTags)
 }
 
-func (p *Profile) matches(path string, packagePath string, declaredProfiles []string, operationTags []string) bool {
+// matches lets only declaredProfiles, the ProfileScope declarations, bypass Include; resolvedProfiles adds the
+// classifier result for an undeclared candidate, which selectors match but which must not bypass Include, because
+// BuiltinClassify puts every candidate in "all".
+func (p *Profile) matches(path string, packagePath string, declaredProfiles []string, resolvedProfiles []string, operationTags []string) (ok bool) {
 	if p == nil {
 		return true
 	}
@@ -102,16 +107,16 @@ func (p *Profile) matches(path string, packagePath string, declaredProfiles []st
 	if len(declaredProfiles) > 0 {
 		for _, dp := range declaredProfiles {
 			if strings.EqualFold(dp, p.Name) {
-				return !excluded(path, packagePath, p.Exclude, declaredProfiles, operationTags)
+				return !excluded(path, packagePath, p.Exclude, resolvedProfiles, operationTags)
 			}
 		}
 	}
 
-	if !p.Include.match(path, packagePath, declaredProfiles, operationTags) {
+	if !p.Include.match(path, packagePath, resolvedProfiles, operationTags) {
 		return false
 	}
 
-	if !p.Exclude.IsEmpty() && excluded(path, packagePath, p.Exclude, declaredProfiles, operationTags) {
+	if !p.Exclude.IsEmpty() && excluded(path, packagePath, p.Exclude, resolvedProfiles, operationTags) {
 		return false
 	}
 

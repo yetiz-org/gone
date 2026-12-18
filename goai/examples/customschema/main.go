@@ -11,7 +11,9 @@
 //     example, format, validation constraints) to fields without forking
 //     the Go type definition.
 //   - Functional options on goai.Register (WithSummary, WithTag,
-//     WithExample, WithExternalDocs, ...) shape the resulting Operation.
+//     WithExample for the request body, WithResponse with
+//     WithResponseExample for a response, WithExternalDocs, ...) shape the
+//     resulting Operation.
 package main
 
 import (
@@ -23,33 +25,33 @@ import (
 	"github.com/yetiz-org/gone/goai"
 )
 
-// CreateAlbumRequest is the request payload for POST /albums.
-type CreateAlbumRequest struct {
-	Title       string   `json:"title" goai:"description=The album title;example=Greatest Hits;minLength=1;maxLength=200"`
-	Artist      string   `json:"artist" goai:"description=Primary credited artist;example=The Beatles"`
-	ReleaseYear int      `json:"release_year" goai:"description=Year of release;minimum=1900;maximum=2100;example=2026"`
-	Genres      []string `json:"genres,omitempty" goai:"description=Free-form genre tags;minItems=1;uniqueItems=true"`
-	Explicit    bool     `json:"explicit" goai:"description=Whether the album carries an explicit content advisory"`
+// CreateInvoiceRequest is the request payload for POST /invoices.
+type CreateInvoiceRequest struct {
+	Title      string   `json:"title" goai:"description=The invoice title;example=Annual subscription;minLength=1;maxLength=200"`
+	Customer   string   `json:"customer" goai:"description=Billed customer name;example=Example Corp"`
+	FiscalYear int      `json:"fiscal_year" goai:"description=Fiscal year the invoice belongs to;minimum=1900;maximum=2100;example=2026"`
+	Labels     []string `json:"labels,omitempty" goai:"description=Free-form labels;minItems=1;uniqueItems=true"`
+	TaxExempt  bool     `json:"tax_exempt" goai:"description=Whether the invoice is exempt from tax"`
 }
 
-// CreateAlbumResponse is the response payload for POST /albums.
-type CreateAlbumResponse struct {
-	ID        string `json:"id" goai:"description=Server-assigned album identifier;example=alb_01J0..."`
+// CreateInvoiceResponse is the response payload for POST /invoices.
+type CreateInvoiceResponse struct {
+	ID        string `json:"id" goai:"description=Server-assigned invoice identifier;example=inv_01J0..."`
 	Title     string `json:"title"`
-	Artist    string `json:"artist"`
+	Customer  string `json:"customer"`
 	CreatedAt string `json:"created_at" goai:"format=date-time;example=2026-04-26T12:00:00Z"`
 }
 
-// AlbumHandler implements POST /albums.
-type AlbumHandler struct {
+// InvoiceHandler implements POST /invoices.
+type InvoiceHandler struct {
 	ghttp.DefaultHTTPHandlerTask
 }
 
-func (h *AlbumHandler) Post(ctx channel.HandlerContext, req *ghttp.Request, resp *ghttp.Response, params map[string]any) ghttp.ErrorResponse {
-	resp.JsonResponse(CreateAlbumResponse{
-		ID:        "alb_demo",
+func (h *InvoiceHandler) Post(ctx channel.HandlerContext, req *ghttp.Request, resp *ghttp.Response, params map[string]any) ghttp.ErrorResponse {
+	resp.JsonResponse(CreateInvoiceResponse{
+		ID:        "inv_demo",
 		Title:     "Demo",
-		Artist:    "Anonymous",
+		Customer:  "Anonymous",
 		CreatedAt: "2026-04-26T12:00:00Z",
 	})
 
@@ -60,45 +62,52 @@ func main() {
 	prev := ghttp.SetSkipHandlerRegister(true)
 	defer ghttp.SetSkipHandlerRegister(prev)
 
-	albumHandler := &AlbumHandler{}
+	invoiceHandler := &InvoiceHandler{}
 
 	// Register links the handler-method pair to typed request/response.
 	// Use typed-nil pointers so reflect can extract the element type even
 	// when callers do not have a concrete value handy.
-	goai.Register(albumHandler, "Post",
-		(*CreateAlbumRequest)(nil),
-		(*CreateAlbumResponse)(nil),
-		goai.WithSummary("Create a new album"),
-		goai.WithDescription("Creates a new album record. The server assigns an immutable identifier."),
-		goai.WithTag("Album"),
-		goai.WithOperationID("albums.create"),
+	goai.Register(invoiceHandler, "Post",
+		(*CreateInvoiceRequest)(nil),
+		(*CreateInvoiceResponse)(nil),
+		goai.WithSummary("Create a new invoice"),
+		goai.WithDescription("Creates a new invoice record. The server assigns an immutable identifier."),
+		goai.WithTag("Invoice"),
+		goai.WithOperationID("invoices.create"),
 		goai.WithExample("application/json", map[string]any{
-			"title":        "Greatest Hits",
-			"artist":       "The Beatles",
-			"release_year": 2026,
-			"genres":       []string{"rock", "pop"},
-			"explicit":     false,
+			"title":       "Annual subscription",
+			"customer":    "Example Corp",
+			"fiscal_year": 2026,
+			"labels":      []string{"subscription", "annual"},
+			"tax_exempt":  false,
 		}),
+		// WithExample describes the request body; response examples go on WithResponse.
+		goai.WithResponse("201", "Invoice created.", goai.WithResponseExample(map[string]any{
+			"id":         "inv_01J0...",
+			"title":      "Annual subscription",
+			"customer":   "Example Corp",
+			"created_at": "2026-04-26T12:00:00Z",
+		})),
 		goai.WithExternalDocs(
-			"https://example.com/docs/albums",
-			"Detailed album lifecycle documentation",
+			"https://example.com/docs/invoices",
+			"Detailed invoice lifecycle documentation",
 		),
-		goai.WithSecurity("OAuth2", "albums:write"),
+		goai.WithSecurity("OAuth2", "invoices:write"),
 	)
 
 	route := ghttp.NewSimpleRoute()
-	route.SetEndpoint("/albums", albumHandler)
+	route.SetEndpoint("/invoices", invoiceHandler)
 
 	candidates := goai.Walk(route)
 	doc := goai.Build(candidates, nil, goai.BuildOptions{
-		Title:       "Album Service API",
+		Title:       "Invoice Service API",
 		Description: "Demonstrates goai.Register + struct tags.",
 		Version:     "1.0.0",
 		Servers: []goai.Server{
 			{URL: "https://api.example.com", Description: "Production"},
 		},
 		Tags: []goai.Tag{
-			{Name: "Album", Description: "Album catalog operations"},
+			{Name: "Invoice", Description: "Invoice billing operations"},
 		},
 	})
 
@@ -110,8 +119,8 @@ func main() {
 				AuthorizationURL: "https://api.example.com/authorize",
 				TokenURL:         "https://api.example.com/oauth/token",
 				Scopes: map[string]string{
-					"albums:read":  "Read album metadata",
-					"albums:write": "Create and modify albums",
+					"invoices:read":  "Read invoice metadata",
+					"invoices:write": "Create and modify invoices",
 				},
 			},
 		},

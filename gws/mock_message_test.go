@@ -169,22 +169,22 @@ func TestMockMessageBuilder_PingPongMessages(t *testing.T) {
 	}
 
 	// Test Ping method
-	mockBuilder.On("Ping", pingData, deadline).Return(expectedPing).Once()
-	result := mockBuilder.Ping(pingData, deadline)
+	mockBuilder.On("Ping", pingData, &deadline).Return(expectedPing).Once()
+	result := mockBuilder.Ping(pingData, &deadline)
 	assert.Equal(t, expectedPing, result, "Ping should return expected PingMessage")
 
 	// Test Pong method
-	mockBuilder.On("Pong", pongData, deadline).Return(expectedPong).Once()
-	result2 := mockBuilder.Pong(pongData, deadline)
+	mockBuilder.On("Pong", pongData, &deadline).Return(expectedPong).Once()
+	result2 := mockBuilder.Pong(pongData, &deadline)
 	assert.Equal(t, expectedPong, result2, "Pong should return expected PongMessage")
 
 	// Test with nil returns
-	mockBuilder.On("Ping", mock.AnythingOfType("[]uint8"), mock.AnythingOfType("time.Time")).Return(nil).Once()
-	result = mockBuilder.Ping([]byte{}, time.Now())
+	mockBuilder.On("Ping", mock.AnythingOfType("[]uint8"), mock.AnythingOfType("*time.Time")).Return(nil).Once()
+	result = mockBuilder.Ping([]byte{}, new(time.Now()))
 	assert.Nil(t, result, "Ping should return nil when configured to do so")
 
-	mockBuilder.On("Pong", mock.AnythingOfType("[]uint8"), mock.AnythingOfType("time.Time")).Return(nil).Once()
-	result2 = mockBuilder.Pong([]byte{}, time.Now())
+	mockBuilder.On("Pong", mock.AnythingOfType("[]uint8"), mock.AnythingOfType("*time.Time")).Return(nil).Once()
+	result2 = mockBuilder.Pong([]byte{}, new(time.Now()))
 	assert.Nil(t, result2, "Pong should return nil when configured to do so")
 
 	// Verify all expectations

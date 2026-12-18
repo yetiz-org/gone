@@ -5,6 +5,7 @@ import (
 	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -87,9 +88,10 @@ func _AssembleDocument(prepared _PreparedSet, profile *Profile, opts BuildOption
 		schemaBld.enumValues = maps.Clone(prepared.EnumValues)
 	}
 
+	failed := map[string]bool{}
 	for _, preparedOp := range prepared.Operations {
 		ec := preparedOp.Candidate
-		if profile != nil && !profile.matches(ec.Path, preparedOp.PackagePath, preparedOp.ResolvedProfiles, preparedOp.Tags) {
+		if profile != nil && !profile.matches(ec.Path, preparedOp.PackagePath, ec.Profiles, preparedOp.ResolvedProfiles, preparedOp.Tags) {
 			continue
 		}
 
@@ -97,11 +99,12 @@ func _AssembleDocument(prepared _PreparedSet, profile *Profile, opts BuildOption
 		op := buildOperation(preparedOp, schemaBld, opts.SuppressEmptySchemas)
 		doc.Paths[ec.Path].SetOperation(ec.Method, op)
 		if preparedOp.OperationDoc != nil {
-			doc._Errors = _AppendUniqueErrors(doc._Errors, preparedOp.OperationDoc._Errors...)
+			doc._Errors = _AppendUniqueErrorsSeen(doc._Errors, failed, preparedOp.OperationDoc._Errors...)
 		}
 	}
 
-	doc._Errors = _AppendUniqueErrors(doc._Errors, schemaBld.errs...)
+	doc._Errors = _AppendUniqueErrorsSeen(doc._Errors, failed, schemaBld.errs...)
+	doc._Warnings = slices.Clone(prepared._Warnings)
 	normalizeDocumentSchemas(doc)
 
 	return doc
@@ -258,16 +261,7 @@ func buildOperation(p _PreparedOperation, schemaBld *schemaBuilder, suppressEmpt
 		needsDefaultSuccessContent = false
 		schema := schemaBld.build(p.RespType)
 		if schema != nil {
-			mt := &MediaType{Schema: schema}
-			if ex, ok := spec.Examples()["application/json"]; ok {
-				mt.Example = ex
-			}
-
-			if bucket, ok := spec.MultiExamples()["application/json"]; ok && len(bucket) > 0 {
-				mt.Examples = bucket
-			}
-
-			successResp.Content = map[string]*MediaType{"application/json": mt}
+			successResp.Content = map[string]*MediaType{"application/json": {Schema: schema}}
 		}
 	}
 
@@ -452,14 +446,18 @@ func paramFromPathParam(p PathParam, in string) *Parameter {
 func _ApplySpecExtraHeaders(op *Operation, successResp *Response, spec Spec) {
 	for _, h := range spec.ExtraHeaders() {
 		if h.In == "header" {
-			op.Parameters = append(op.Parameters, &Parameter{
+			param := &Parameter{
 				Name:        h.Name,
 				In:          "header",
 				Description: h.Description,
 				Required:    h.Required,
 				Schema:      &Schema{Type: "string"},
-				Example:     h.Example,
-			})
+			}
+			if h.Example != "" {
+				param.Example = h.Example
+			}
+
+			op.Parameters = append(op.Parameters, param)
 
 			continue
 		}
@@ -468,13 +466,23 @@ func _ApplySpecExtraHeaders(op *Operation, successResp *Response, spec Spec) {
 			successResp.Headers = map[string]*Header{}
 		}
 
-		successResp.Headers[h.Name] = &Header{
-			Description: h.Description,
-			Required:    h.Required,
-			Schema:      &Schema{Type: "string"},
-			Example:     h.Example,
-		}
+		successResp.Headers[h.Name] = _HeaderFromDef(h)
 	}
+}
+
+// _HeaderFromDef converts a declared response header, leaving example unset when the declaration has none so no empty
+// example is emitted.
+func _HeaderFromDef(h HeaderDef) (header *Header) {
+	header = &Header{
+		Description: h.Description,
+		Required:    h.Required,
+		Schema:      &Schema{Type: "string"},
+	}
+	if h.Example != "" {
+		header.Example = h.Example
+	}
+
+	return header
 }
 
 // successStatus returns the conventional success code for a method.
@@ -604,12 +612,7 @@ func _ApplyResponseSpec(op *Operation, status string, rs *ResponseSpec, schemaBl
 		}
 
 		for _, h := range rs.Headers {
-			resp.Headers[h.Name] = &Header{
-				Description: h.Description,
-				Required:    h.Required,
-				Schema:      &Schema{Type: "string"},
-				Example:     h.Example,
-			}
+			resp.Headers[h.Name] = _HeaderFromDef(h)
 		}
 	}
 }
@@ -697,6 +700,9 @@ func _DeduplicateStrings(values []string) []string {
 	return out
 }
 
+// _MergeOperationDocSchemas adds doc's schemas to the build's components. It decides every rename against the state
+// before this doc, then rewrites doc's names and refs in one pass, so a rename never lands on, or is renamed again
+// by, another of doc's own schemas.
 func _MergeOperationDocSchemas(schemaBld *schemaBuilder, doc *OperationDoc) {
 	if schemaBld == nil || schemaBld.components == nil || doc == nil || len(doc.Schemas) == 0 {
 		return
@@ -712,24 +718,87 @@ func _MergeOperationDocSchemas(schemaBld *schemaBuilder, doc *OperationDoc) {
 	}
 	sort.Strings(names)
 
+	renames := map[string]string{}
+	taken := map[string]bool{}
 	for _, name := range names {
-		schema := doc.Schemas[name]
-		pkg := doc.SchemaPackages[name]
-		targetName := _OperationDocSchemaComponentName(schemaBld, name, pkg)
-		if targetName != name {
-			_RenameOperationDocSchemaRef(doc, name, targetName)
-			schema = doc.Schemas[targetName]
-			name = targetName
+		target := _OperationDocSchemaComponentName(schemaBld, name, doc.SchemaPackages[name], doc._SchemaIdentities[name])
+
+		// A name the same type holds stays shared; one a different type holds, reflected or documented, does not. A
+		// schema without an identity, from a custom extractor, keeps sharing.
+		if identity := doc._SchemaIdentities[name]; identity != "" && schemaBld._NameHeldByOther(target, identity) {
+			target += "." + _IdentityHash(identity)
 		}
 
+		// Equal identities do not prove one type: a function-local type reflection registers spells like a top-level
+		// type a doc declares, so a reflected holder shares its name only with a schema of the same shape.
+		if identity := doc._SchemaIdentities[name]; identity != "" && schemaBld.typeOfName[target] != nil && !_SameDocSchemaShape(schemaBld, doc, name, target) {
+			// A distinct name this type already settled on, by another doc or by the reflected type it is, is shared:
+			// every holder of the candidate spells this identity and the candidate has this schema's shape.
+			sameDocType := func(candidate string) (same bool) {
+				docIdentity, holder := schemaBld._DocIdentityOfName[candidate], schemaBld.typeOfName[candidate]
+				if docIdentity == "" && holder == nil || docIdentity != "" && docIdentity != identity ||
+					holder != nil && holder.PkgPath()+"\x00"+holder.Name() != identity {
+					return false
+				}
+
+				return _SameDocSchemaShape(schemaBld, doc, name, candidate)
+			}
+			target = schemaBld._DistinctComponentName(_ComponentKey(_FullOperationDocSchemaComponentName(name, doc.SchemaPackages[name]), identity), "doc", identity, sameDocType)
+		}
+
+		if target != name {
+			renames[name] = target
+		}
+	}
+
+	for _, name := range names {
+		if _, renamed := renames[name]; !renamed {
+			taken[name] = true
+		}
+	}
+
+	for _, name := range names {
+		target, renamed := renames[name]
+		if !renamed {
+			continue
+		}
+
+		if taken[target] {
+			target += "." + _IdentityHash(doc.SchemaPackages[name]+"\x00"+name)
+			renames[name] = target
+		}
+
+		taken[target] = true
+	}
+
+	_RenameOperationDocSchemaRefs(doc, renames)
+	for _, name := range slices.Sorted(maps.Keys(doc.Schemas)) {
 		if _, exists := schemaBld.components.Schemas[name]; !exists {
-			schemaBld.components.Schemas[name] = schema
+			schemaBld.components.Schemas[name] = doc.Schemas[name]
+			if identity := doc._SchemaIdentities[name]; identity != "" {
+				schemaBld._DocIdentityOfName[name] = identity
+			}
 		}
 
-		if pkg != "" {
+		if pkg := doc.SchemaPackages[name]; pkg != "" {
 			schemaBld.pkgOfName[name] = pkg
 		}
 	}
+}
+
+// _SameDocSchemaShape reports whether doc's schema name, whose refs name doc's own schemas before any rename, describes
+// the same values as the component target holds.
+func _SameDocSchemaShape(schemaBld *schemaBuilder, doc *OperationDoc, name string, target string) (same bool) {
+	comparer := &_ShapeComparer{_Right: schemaBld._SchemaOfRef, _Assumed: map[[2]string]bool{}}
+	comparer._Left = func(ref string) (schema *Schema) {
+		if local, found := strings.CutPrefix(ref, "#/components/schemas/"); found && doc.Schemas[local] != nil {
+			return doc.Schemas[local]
+		}
+
+		return schemaBld._SchemaOfRef(ref)
+	}
+
+	return comparer._Same(doc.Schemas[name], schemaBld.components.Schemas[target])
 }
 
 func _MergeOperationDocSchemasForCandidate(schemaBld *schemaBuilder, doc *OperationDoc, op *Operation, c OperationCandidate) {
@@ -743,9 +812,10 @@ func _MergeOperationDocSchemasForCandidate(schemaBld *schemaBuilder, doc *Operat
 	}
 
 	tmp := &OperationDoc{
-		Operation:      *op,
-		Schemas:        _CloneSchemaMap(doc.Schemas),
-		SchemaPackages: _CloneSchemaPackageMap(doc.SchemaPackages),
+		Operation:         *op,
+		Schemas:           _CloneSchemaMap(doc.Schemas),
+		SchemaPackages:    _CloneSchemaPackageMap(doc.SchemaPackages),
+		_SchemaIdentities: maps.Clone(doc._SchemaIdentities),
 	}
 	for _, endpointOperation := range doc.EndpointOperations {
 		if !_OperationEndpointEqual(endpointOperation.Endpoint, selectedEndpoint) {
@@ -765,19 +835,27 @@ func _MergeOperationDocSchemasForCandidate(schemaBld *schemaBuilder, doc *Operat
 	*op = tmp.Operation
 }
 
-func _OperationDocSchemaComponentName(schemaBld *schemaBuilder, name string, pkg string) string {
+// _OperationDocSchemaComponentName picks the component name for a doc schema. Names are a function of the type's
+// lossless identity, so the same name in the same package is the same type and is shared; only a name another
+// package holds moves to the full package path.
+func _OperationDocSchemaComponentName(schemaBld *schemaBuilder, name string, pkg string, identity string) (target string) {
 	if pkg == "" {
 		return name
 	}
 
+	// A schema without an identity, from a custom extractor, hashes its package and name instead.
+	if identity == "" {
+		identity = pkg + "\x00" + name
+	}
+
 	if existingPkg, seen := schemaBld.pkgOfName[name]; seen && existingPkg != pkg {
-		return _FullOperationDocSchemaComponentName(name, pkg)
+		return _ComponentKey(_FullOperationDocSchemaComponentName(name, pkg), identity)
 	}
 
 	if _, exists := schemaBld.components.Schemas[name]; exists {
 		existingPkg := schemaBld.pkgOfName[name]
 		if existingPkg == "" || existingPkg != pkg {
-			return _FullOperationDocSchemaComponentName(name, pkg)
+			return _ComponentKey(_FullOperationDocSchemaComponentName(name, pkg), identity)
 		}
 	}
 
@@ -798,30 +876,53 @@ func _FullOperationDocSchemaComponentName(name string, pkg string) string {
 	return strings.ReplaceAll(pkg, "/", ".") + "." + typeName
 }
 
-func _RenameOperationDocSchemaRef(doc *OperationDoc, oldName string, newName string) {
-	if oldName == newName {
+// _RenameOperationDocSchemaRefs applies every old-to-new name in renames to doc's schemas, packages, and refs at
+// once; each ref is looked up once, so a renamed ref is never renamed again.
+func _RenameOperationDocSchemaRefs(doc *OperationDoc, renames map[string]string) {
+	if len(renames) == 0 {
 		return
 	}
 
-	schema := doc.Schemas[oldName]
-	delete(doc.Schemas, oldName)
-	doc.Schemas[newName] = schema
+	schemas := make(map[string]*Schema, len(doc.Schemas))
+	packages := make(map[string]string, len(doc.SchemaPackages))
+	refs := make(map[string]string, len(renames))
+	for name, schema := range doc.Schemas {
+		newName := name
+		if renamed, ok := renames[name]; ok {
+			newName = renamed
+			refs["#/components/schemas/"+name] = "#/components/schemas/" + renamed
+		}
 
-	if doc.SchemaPackages != nil {
-		pkg := doc.SchemaPackages[oldName]
-		delete(doc.SchemaPackages, oldName)
-		doc.SchemaPackages[newName] = pkg
+		schemas[newName] = schema
 	}
 
-	oldRef := "#/components/schemas/" + oldName
-	newRef := "#/components/schemas/" + newName
-	_RewriteSchemaRefsInOperation(&doc.Operation, oldRef, newRef)
+	for name, pkg := range doc.SchemaPackages {
+		if renamed, ok := renames[name]; ok {
+			name = renamed
+		}
+
+		packages[name] = pkg
+	}
+
+	identities := make(map[string]string, len(doc._SchemaIdentities))
+	for name, identity := range doc._SchemaIdentities {
+		if renamed, ok := renames[name]; ok {
+			name = renamed
+		}
+
+		identities[name] = identity
+	}
+
+	doc.Schemas = schemas
+	doc.SchemaPackages = packages
+	doc._SchemaIdentities = identities
+	_RewriteSchemaRefsInOperation(&doc.Operation, refs)
 	for _, schema := range doc.Schemas {
-		_RewriteSchemaRef(schema, oldRef, newRef)
+		_RewriteSchemaRef(schema, refs)
 	}
 }
 
-func _RewriteSchemaRefsInOperation(op *Operation, oldRef string, newRef string) {
+func _RewriteSchemaRefsInOperation(op *Operation, refs map[string]string) {
 	if op == nil {
 		return
 	}
@@ -831,12 +932,12 @@ func _RewriteSchemaRefsInOperation(op *Operation, oldRef string, newRef string) 
 			continue
 		}
 
-		_RewriteSchemaRef(param.Schema, oldRef, newRef)
-		_RewriteSchemaRefsInMediaTypes(param.Content, oldRef, newRef)
+		_RewriteSchemaRef(param.Schema, refs)
+		_RewriteSchemaRefsInMediaTypes(param.Content, refs)
 	}
 
 	if op.RequestBody != nil {
-		_RewriteSchemaRefsInMediaTypes(op.RequestBody.Content, oldRef, newRef)
+		_RewriteSchemaRefsInMediaTypes(op.RequestBody.Content, refs)
 	}
 
 	for _, resp := range op.Responses {
@@ -844,82 +945,82 @@ func _RewriteSchemaRefsInOperation(op *Operation, oldRef string, newRef string) 
 			continue
 		}
 
-		_RewriteSchemaRefsInMediaTypes(resp.Content, oldRef, newRef)
+		_RewriteSchemaRefsInMediaTypes(resp.Content, refs)
 		for _, header := range resp.Headers {
 			if header == nil {
 				continue
 			}
 
-			_RewriteSchemaRef(header.Schema, oldRef, newRef)
-			_RewriteSchemaRefsInMediaTypes(header.Content, oldRef, newRef)
+			_RewriteSchemaRef(header.Schema, refs)
+			_RewriteSchemaRefsInMediaTypes(header.Content, refs)
 		}
 	}
 
 	for _, callback := range op.Callbacks {
 		for _, pathItem := range callback {
-			_RewriteSchemaRefsInPathItem(pathItem, oldRef, newRef)
+			_RewriteSchemaRefsInPathItem(pathItem, refs)
 		}
 	}
 }
 
-func _RewriteSchemaRefsInPathItem(item *PathItem, oldRef string, newRef string) {
+func _RewriteSchemaRefsInPathItem(item *PathItem, refs map[string]string) {
 	if item == nil {
 		return
 	}
 
-	_RewriteSchemaRefsInOperation(item.Get, oldRef, newRef)
-	_RewriteSchemaRefsInOperation(item.Put, oldRef, newRef)
-	_RewriteSchemaRefsInOperation(item.Post, oldRef, newRef)
-	_RewriteSchemaRefsInOperation(item.Delete, oldRef, newRef)
-	_RewriteSchemaRefsInOperation(item.Options, oldRef, newRef)
-	_RewriteSchemaRefsInOperation(item.Head, oldRef, newRef)
-	_RewriteSchemaRefsInOperation(item.Patch, oldRef, newRef)
-	_RewriteSchemaRefsInOperation(item.Trace, oldRef, newRef)
+	_RewriteSchemaRefsInOperation(item.Get, refs)
+	_RewriteSchemaRefsInOperation(item.Put, refs)
+	_RewriteSchemaRefsInOperation(item.Post, refs)
+	_RewriteSchemaRefsInOperation(item.Delete, refs)
+	_RewriteSchemaRefsInOperation(item.Options, refs)
+	_RewriteSchemaRefsInOperation(item.Head, refs)
+	_RewriteSchemaRefsInOperation(item.Patch, refs)
+	_RewriteSchemaRefsInOperation(item.Trace, refs)
 	for _, param := range item.Parameters {
 		if param == nil {
 			continue
 		}
 
-		_RewriteSchemaRef(param.Schema, oldRef, newRef)
-		_RewriteSchemaRefsInMediaTypes(param.Content, oldRef, newRef)
+		_RewriteSchemaRef(param.Schema, refs)
+		_RewriteSchemaRefsInMediaTypes(param.Content, refs)
 	}
 }
 
-func _RewriteSchemaRefsInMediaTypes(content map[string]*MediaType, oldRef string, newRef string) {
+func _RewriteSchemaRefsInMediaTypes(content map[string]*MediaType, refs map[string]string) {
 	for _, mt := range content {
 		if mt == nil {
 			continue
 		}
 
-		_RewriteSchemaRef(mt.Schema, oldRef, newRef)
+		_RewriteSchemaRef(mt.Schema, refs)
 	}
 }
 
-func _RewriteSchemaRef(schema *Schema, oldRef string, newRef string) {
+func _RewriteSchemaRef(schema *Schema, refs map[string]string) {
 	if schema == nil {
 		return
 	}
 
-	if schema.Ref == oldRef {
+	if newRef, ok := refs[schema.Ref]; ok {
 		schema.Ref = newRef
 	}
 
-	_RewriteSchemaRef(schema.Items, oldRef, newRef)
-	_RewriteSchemaRef(schema.Not, oldRef, newRef)
+	_RewriteSchemaRef(schema.Items, refs)
+	_RewriteSchemaRef(schema.Not, refs)
 	for _, item := range schema.OneOf {
-		_RewriteSchemaRef(item, oldRef, newRef)
+		_RewriteSchemaRef(item, refs)
 	}
 	for _, item := range schema.AllOf {
-		_RewriteSchemaRef(item, oldRef, newRef)
+		_RewriteSchemaRef(item, refs)
 	}
 	for _, item := range schema.AnyOf {
-		_RewriteSchemaRef(item, oldRef, newRef)
+		_RewriteSchemaRef(item, refs)
 	}
 	for _, prop := range schema.Properties {
-		_RewriteSchemaRef(prop, oldRef, newRef)
+		_RewriteSchemaRef(prop, refs)
 	}
 	if additional, ok := schema.AdditionalProperties.(*Schema); ok {
-		_RewriteSchemaRef(additional, oldRef, newRef)
+		_RewriteSchemaRef(additional, refs)
 	}
 }
 
@@ -1554,6 +1655,11 @@ func _MergeOperationDocResponses(op *Operation, docResponses map[string]*Respons
 
 		resp := op.Responses[status]
 		if resp == nil {
+			// OpenAPI requires a response description, as for spec-declared responses.
+			if docResp.Description == "" {
+				docResp.Description = _DefaultDescriptionForStatus(status)
+			}
+
 			op.Responses[status] = docResp
 
 			continue

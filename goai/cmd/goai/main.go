@@ -100,8 +100,10 @@ merge and lint are pure file operations and require no project code.`)
 //	<root>/goaispec
 //
 // Anything supplied after `-args` on the command line is forwarded to the
-// project binary verbatim, so callers can pass `-o`, `-title`, etc.
-func runEmit(args []string) error {
+// project binary verbatim, so callers can pass `-o`, `-title`, etc. The emit
+// -o flag, unlike a forwarded one, is resolved against the caller's working
+// directory instead of --root.
+func runEmit(args []string) (emitErr error) {
 	fs := flag.NewFlagSet("goai emit", flag.ContinueOnError)
 	root := fs.String("root", ".", "project root containing a goai entry point")
 	output := fs.String("o", "", "output path (forwarded to the project binary as -o)")
@@ -150,8 +152,15 @@ func runEmit(args []string) error {
 	}
 
 	runArgs := []string{"run", "./" + rel}
-	if *output != "" {
-		runArgs = append(runArgs, "-o", *output)
+	if out := *output; out != "" {
+		// go run executes under --root, so resolve the output against the caller's working directory first.
+		if out != "-" {
+			if out, err = filepath.Abs(out); err != nil {
+				return fmt.Errorf("resolve output %s: %w", *output, err)
+			}
+		}
+
+		runArgs = append(runArgs, "-o", out)
 	}
 
 	runArgs = append(runArgs, passthrough...)

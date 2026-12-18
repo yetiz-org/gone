@@ -561,3 +561,35 @@ func TestSimpleUDP_EchoRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// TestSimpleUDP_EchoRoundTripLargeFrames checks that frames past the default 1024-byte read buffer, up to
+// MaxFrameLength, reach the server and come back whole.
+func TestSimpleUDP_EchoRoundTripLargeFrames(t *testing.T) {
+	probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	addr := probe.LocalAddr().(*net.UDPAddr)
+	require.NoError(t, probe.Close())
+
+	server := NewServer(&echoRoundTripHandler{})
+	server.Start(addr)
+	t.Cleanup(func() { server.Stop().Sync() })
+	received := &receiveRoundTripHandler{got: make(chan string, 2)}
+	client := NewClient(received)
+	client.Start(addr)
+	t.Cleanup(func() { client.Channel().Close().Sync() })
+
+	for _, size := range []int{3000, MaxFrameLength} {
+		payload := make([]byte, size)
+		for index := range payload {
+			payload[index] = byte(index % 251)
+		}
+
+		require.NoError(t, client.Channel().Write(buf.NewByteBuf(payload)).Sync().Error(), "the %d-byte frame should be sent", size)
+		select {
+		case got := <-received.got:
+			require.Equal(t, string(payload), got, "the %d-byte frame should come back whole", size)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("no echo for the %d-byte frame", size)
+		}
+	}
+}

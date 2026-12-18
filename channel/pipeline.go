@@ -118,7 +118,8 @@ func (h *headHandler) ErrorCaught(ctx HandlerContext, err error) {
 	if e, ok := err.(*kkpanic.CaughtImpl); ok {
 		ce = e
 	} else {
-		ce = kkpanic.Convert(e)
+		// Only the type is logged: the message may carry input such as credentials.
+		ce = kkpanic.Convert(fmt.Sprintf("%T", err))
 	}
 
 	kklogger.ErrorJ("channel:HeadHandler.ErrorCaught#error_caught!error", ce)

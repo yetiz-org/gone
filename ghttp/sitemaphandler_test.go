@@ -280,7 +280,7 @@ func TestSitemapHandlerBuildsBaseURLFromRequest(t *testing.T) {
 	route.SetEndpoint("/login", &sitemapHTMLTask{})
 
 	handler := NewSitemapHandlerTask(route)
-	req := &Request{request: httptest.NewRequest("GET", "http://internal.test/sitemap.xml", nil)}
+	req := &Request{request: httptest.NewRequest("GET", "http://internal.test/sitemap.xml", nil), forwarded: true}
 	req.Header().Set("X-Forwarded-Proto", "https")
 	req.request.Host = "public.example"
 	resp := EmptyResponse()
@@ -291,6 +291,35 @@ func TestSitemapHandlerBuildsBaseURLFromRequest(t *testing.T) {
 
 	if body := string(resp.Body().Bytes()); !containsAll(body, "https://public.example/login") {
 		t.Fatalf("sitemap did not use request base URL: %s", body)
+	}
+}
+
+// X-Forwarded-Proto counts only from a trusted proxy and only as http or https.
+func TestSitemapHandlerIgnoresUntrustedForwardedProto(t *testing.T) {
+	route := NewSimpleRoute()
+	route.SetEndpoint("/login", &sitemapHTMLTask{})
+	handler := NewSitemapHandlerTask(route)
+	for _, tt := range []struct {
+		_Name      string
+		_Forwarded bool
+		_Proto     string
+		_Want      string
+	}{
+		{_Name: "untrusted peer", _Proto: "https", _Want: "http://public.example/login"},
+		{_Name: "trusted peer with another scheme", _Forwarded: true, _Proto: "javascript", _Want: "http://public.example/login"},
+		{_Name: "trusted peer in another case", _Forwarded: true, _Proto: "HTTPS", _Want: "https://public.example/login"},
+	} {
+		req := &Request{request: httptest.NewRequest("GET", "http://public.example/sitemap.xml", nil), forwarded: tt._Forwarded}
+		req.Header().Set("X-Forwarded-Proto", tt._Proto)
+		resp := EmptyResponse()
+
+		if err := handler.Get(nil, req, resp, map[string]any{}); err != nil {
+			t.Fatalf("%s: sitemap handler returned error: %v", tt._Name, err)
+		}
+
+		if body := string(resp.Body().Bytes()); !strings.Contains(body, "<loc>"+tt._Want+"</loc>") {
+			t.Fatalf("%s: want %s in %s", tt._Name, tt._Want, body)
+		}
 	}
 }
 

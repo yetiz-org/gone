@@ -1,6 +1,8 @@
 package goai
 
 import (
+	"errors"
+	"fmt"
 	"maps"
 	"reflect"
 	"slices"
@@ -15,6 +17,9 @@ type _PreparedSet struct {
 	// EnumValues holds the registered enum values resolved while preparing, keyed like RegisterEnum, so assemblers
 	// reuse one snapshot per build instead of calling the sources again.
 	EnumValues map[string][]any
+	// _Warnings holds the docstring warnings of every candidate, located by handler method, whether or not its doc
+	// produced an operation or matched the profile.
+	_Warnings []error
 }
 
 // _PreparedOperation is one walker candidate with provider, docstring,
@@ -84,7 +89,9 @@ func _PrepareOperationCandidates(candidates []OperationCandidate, profile *Profi
 	operations := make([]_PreparedOperation, 0, len(candidates))
 	matching := make([]_PreparedOperation, 0, len(candidates))
 
+	warned := map[string]bool{}
 	for _, c := range candidates {
+		prepared._Warnings = _AppendDocWarnings(prepared._Warnings, warned, c, docExtractor)
 		soleCandidate := groupCounts[_CandidateGroupKeyFor(c)] == 1
 		for _, ec := range _ExpandCandidateFromDocstringEndpoints(c, docExtractor, soleCandidate) {
 			ec = _CandidateWithPathTemplateParams(ec)
@@ -97,7 +104,7 @@ func _PrepareOperationCandidates(candidates []OperationCandidate, profile *Profi
 			operationDoc, operationDocOp, operationDocMatches := _ResolveCandidateOperationDoc(ec, docExtractor)
 			tags := _ResolvedOperationTags(spec, operationDocOp, ec, tsClassifier)
 			packagePath := handlerPackagePath(ec.Handler)
-			matches := profile == nil || profile.matches(ec.Path, packagePath, profiles, tags)
+			matches := profile == nil || profile.matches(ec.Path, packagePath, ec.Profiles, profiles, tags)
 			securityRefs := append([]SecurityRef(nil), ec.SecurityRefs...)
 			specSecurityRefs := dedupeSecurityRefs(spec.Security())
 			if matches {
@@ -123,6 +130,7 @@ func _PrepareOperationCandidates(candidates []OperationCandidate, profile *Profi
 				PackagePath:            packagePath,
 				SynthesizedOperationID: synthesiseOperationID(ec),
 			}
+			_LocateFragmentErrors(op.OperationDoc, ec)
 			operations = append(operations, op)
 			if matches {
 				matching = append(matching, op)
@@ -134,6 +142,41 @@ func _PrepareOperationCandidates(candidates []OperationCandidate, profile *Profi
 	prepared.SchemaNames, prepared.EnumValues = _ResolveSchemaNames(matching)
 
 	return prepared
+}
+
+// _AppendDocWarnings adds the warnings of c's doc, prefixed with its handler method, to warnings, whose messages
+// warned holds. It reads the doc even when the extractor reports no operation, because a doc whose every directive is
+// malformed carries only warnings.
+func _AppendDocWarnings(warnings []error, warned map[string]bool, c OperationCandidate, docExtractor OperationDocExtractor) (merged []error) {
+	merged = warnings
+	if docExtractor == nil {
+		return merged
+	}
+
+	doc, _ := docExtractor(c.Handler, c.HandlerMethod)
+	if doc == nil {
+		return merged
+	}
+
+	for _, warning := range doc._Warnings {
+		merged = _AppendUniqueErrorsSeen(merged, warned, fmt.Errorf("goai: warning: %s.%s: %w", handlerKey(c.Handler), c.HandlerMethod, warning))
+	}
+
+	return merged
+}
+
+// _LocateFragmentErrors replaces each unknown-fragment error in doc, an owned clone, with one that names c's handler
+// method, so the fatal error stays locatable without the fragment name.
+func _LocateFragmentErrors(doc *OperationDoc, c OperationCandidate) {
+	if doc == nil {
+		return
+	}
+
+	for i, err := range doc._Errors {
+		if errors.Is(err, _ErrUnknownFragment) {
+			doc._Errors[i] = fmt.Errorf("goai: %s.%s: %w", handlerKey(c.Handler), c.HandlerMethod, _ErrUnknownFragment)
+		}
+	}
 }
 
 func _ResolveCandidateSpec(c OperationCandidate) (spec Spec, hasEntry bool, reqType reflect.Type, respType reflect.Type) {
@@ -209,6 +252,7 @@ func _ResolveSchemaNames(operations []_PreparedOperation) (names map[reflect.Typ
 func _ClonePreparedSet(set _PreparedSet) (cloned _PreparedSet) {
 	cloned.SchemaNames = _CloneTypeNameMap(set.SchemaNames)
 	cloned.EnumValues = maps.Clone(set.EnumValues)
+	cloned._Warnings = slices.Clone(set._Warnings)
 	if len(set.Operations) == 0 {
 		return cloned
 	}
@@ -350,10 +394,12 @@ func _CloneOperationDoc(doc *OperationDoc) (cloned *OperationDoc) {
 
 	copyDoc := *doc
 	copyDoc._Errors = slices.Clone(doc._Errors)
+	copyDoc._Warnings = slices.Clone(doc._Warnings)
 	copyDoc.Endpoints = append([]OperationEndpoint(nil), doc.Endpoints...)
 	copyDoc.Operation = _CloneOperationDeep(doc.Operation)
 	copyDoc.Schemas = cloneSchemaMap(doc.Schemas)
 	copyDoc.SchemaPackages = _CloneSchemaPackageMap(doc.SchemaPackages)
+	copyDoc._SchemaIdentities = maps.Clone(doc._SchemaIdentities)
 	if len(doc.EndpointOperations) > 0 {
 		copyDoc.EndpointOperations = make([]OperationEndpointDoc, len(doc.EndpointOperations))
 		for i, item := range doc.EndpointOperations {

@@ -28,6 +28,7 @@ func TestWrapRequestForwardedForTrust(t *testing.T) {
 		name      string
 		peer      string
 		header    string
+		_Lines    []string // separate X-Forwarded-For header lines, overriding header
 		trust     func(net.IP) bool
 		wantIP    string
 		wantAddrs []string
@@ -38,6 +39,7 @@ func TestWrapRequestForwardedForTrust(t *testing.T) {
 		{name: "custom trust restores the header", peer: "1.1.1.1:1234", trust: func(net.IP) bool { return true }, wantIP: "8.8.8.8", wantAddrs: []string{"8.8.8.8", "10.0.0.2", "1.1.1.1:1234"}},
 		{name: "entries without spaces are split", peer: "10.0.0.5:1234", header: "8.8.4.4,10.0.0.2", trust: func(ip net.IP) bool { return ip.IsPrivate() }, wantIP: "8.8.4.4", wantAddrs: []string{"8.8.4.4", "10.0.0.2", "10.0.0.5:1234"}},
 		{name: "non IP tokens reject the chain", peer: "10.0.0.5:1234", header: "8.8.4.4, unknown", trust: func(ip net.IP) bool { return ip.IsPrivate() }, wantIP: "10.0.0.5", wantAddrs: []string{"10.0.0.5:1234"}},
+		{name: "a proxy line appended after a client line is read last", peer: "10.0.0.1:5555", _Lines: []string{"6.6.6.6", "203.0.113.9"}, trust: func(ip net.IP) bool { return ip.IsPrivate() }, wantIP: "203.0.113.9", wantAddrs: []string{"6.6.6.6", "203.0.113.9", "10.0.0.1:5555"}},
 	}
 
 	for _, tt := range tests {
@@ -53,6 +55,9 @@ func TestWrapRequestForwardedForTrust(t *testing.T) {
 			req := httptest.NewRequest(MethodGet, "/", nil)
 			req.RemoteAddr = tt.peer
 			req.Header.Set("X-Forwarded-For", cmp.Or(tt.header, "8.8.8.8, 10.0.0.2"))
+			if tt._Lines != nil {
+				req.Header["X-Forwarded-For"] = tt._Lines
+			}
 
 			wrapped := WrapRequest(ch, req)
 
