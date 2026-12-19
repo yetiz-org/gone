@@ -10,7 +10,7 @@ require (
 	github.com/stretchr/testify v1.11.1
 	github.com/tdewolff/minify/v2 v2.24.0
 	github.com/yetiz-org/goth-base62 v1.2.0
-	github.com/yetiz-org/goth-bytebuf v1.2.1
+	github.com/yetiz-org/goth-bytebuf v1.2.2
 	github.com/yetiz-org/goth-concurrent v1.2.3
 	github.com/yetiz-org/goth-kkerror v1.0.0
 	github.com/yetiz-org/goth-kklogger v1.2.8
