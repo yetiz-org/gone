@@ -12,6 +12,7 @@ import (
 	"runtime/debug"
 
 	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/modelcontextprotocol/go-sdk/extensions/skills"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	kklogger "github.com/yetiz-org/goth-kklogger"
 )
@@ -208,13 +209,19 @@ func (s *Server) _BudgetMiddleware(next mcp.MethodHandler) (handler mcp.MethodHa
 			}
 		}()
 
-		if method == "tools/call" && ctx.Value(callBudgetKey{}) == nil {
+		skillCall := s._LiveSkills && (method == skills.MethodList || method == skills.MethodGet ||
+			method == skills.MethodReadDirectory || method == "resources/read")
+		if (method == "tools/call" || skillCall) && ctx.Value(callBudgetKey{}) == nil {
 			select {
 			case s._InFlight <- struct{}{}:
 				defer func() { <-s._InFlight }()
 				ctx = context.WithValue(ctx, callBudgetKey{}, true)
 			default:
 				failure := &_ToolError{_Category: _TemporarilyUnavailable}
+				if skillCall {
+					return nil, failure
+				}
+
 				toolResult := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(failure._Public()._JSON())}}}
 				toolResult.SetError(failure)
 				return toolResult, nil

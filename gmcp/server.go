@@ -1,4 +1,6 @@
-// Package gmcp serves Model Context Protocol tools that forward to ghttp handler functions.
+// Package gmcp serves Model Context Protocol tools that forward to ghttp handler functions and optional skills.
+//
+// Options.Skills publishes SKILL.md files and their resources. Caller.SkillVisible controls access to each group.
 //
 // A handler task declares one tool per REST function through MCPIndex, MCPGet, MCPPost, MCPPut, MCPPatch, or
 // MCPDelete. Server.Bind derives each tool's input schema and REST mapping from its input type, and every tool call is
@@ -21,6 +23,7 @@ import (
 	"sync/atomic"
 
 	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/modelcontextprotocol/go-sdk/extensions/skills"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/yetiz-org/gone/channel"
 	"github.com/yetiz-org/gone/ghttp"
@@ -31,6 +34,8 @@ const DefaultIDPattern = `^[0-9A-Za-z_~-][0-9A-Za-z._~-]*$`
 
 // Options configures a Server.
 type Options struct {
+	// Skills enables skill discovery and resource reads when set.
+	Skills *Skills
 	// Instructions is returned to clients in the initialize result.
 	Instructions string
 	// Allows reports whether an MCP access token may call method on the canonical route path. Bind panics for a tool
@@ -62,7 +67,7 @@ type Options struct {
 	// MaxBatchCalls explicitly permits legacy batches of up to this many elements, including notifications.
 	// Zero rejects all batches before SDK fan-out. Negative values are invalid.
 	MaxBatchCalls int
-	// MaxConcurrentCalls bounds executing tool calls across requests. Zero uses 32; overflow fails without queueing.
+	// MaxConcurrentCalls bounds tool calls and, with live groups, skill requests. Zero uses 32; overflow fails without queueing.
 	MaxConcurrentCalls int
 	// MaxConcurrentSubscriptions bounds open subscriptions/listen requests across requests; each holds its connection
 	// until the client cancels it. Zero uses 1024; overflow fails without queueing.
@@ -85,6 +90,8 @@ type Caller struct {
 	// It does not authorize calls: tools/call and the gateway query still forward every bound tool, and the REST route
 	// authorizes each call. Nil lists every tool.
 	ToolVisible func(tool BoundTool) (visible bool)
+	// SkillVisible authorizes discovery and reads by group. Nil allows every group.
+	SkillVisible func(group string) (visible bool)
 }
 
 // Server owns one MCP server, its stateless Streamable HTTP transport, and the tools bound from a ghttp route.
@@ -98,6 +105,7 @@ type Server struct {
 	_Catalog     []*mcp.Tool
 	_Bound       atomic.Bool
 	_Tools       atomic.Pointer[[]BoundTool]
+	_LiveSkills  bool
 	_InFlight    chan struct{}
 	_Listening   chan struct{}
 }
@@ -155,7 +163,7 @@ type BoundTool struct {
 
 type _CallerKey struct{}
 
-// New creates a Server identified by implementation. It panics for an invalid IDPattern, output limit, or call limit.
+// New creates a Server identified by implementation. It panics for an invalid IDPattern, output limit, call limit, or skills configuration.
 func New(implementation *mcp.Implementation, options Options) (server *Server) {
 	if options.IDPattern == "" {
 		options.IDPattern = DefaultIDPattern
@@ -196,6 +204,12 @@ func New(implementation *mcp.Implementation, options Options) (server *Server) {
 	dataURL := &jsonschema.Schema{Type: "string", Pattern: _DataURLPattern, Description: _InputDataURLDescription}
 	idSchema := &jsonschema.Schema{Type: "string", MinLength: new(1), Pattern: options.IDPattern}
 
+	sdkOptions := &mcp.ServerOptions{Instructions: options.Instructions}
+	if options.Skills != nil {
+		sdkOptions.Capabilities = &mcp.ServerCapabilities{Logging: &mcp.LoggingCapabilities{}, Resources: &mcp.ResourceCapabilities{}}
+		sdkOptions.Capabilities.AddExtension(skills.ExtensionID, map[string]any{"directoryRead": options.Skills.DirectoryRead})
+	}
+
 	server = &Server{
 		_Options:     options,
 		_IDPattern:   regexp.MustCompile("^(?:" + options.IDPattern + ")$"),
@@ -215,7 +229,11 @@ func New(implementation *mcp.Implementation, options Options) (server *Server) {
 				AdditionalProperties: &jsonschema.Schema{Not: &jsonschema.Schema{}},
 			},
 		},
-		_SDK: mcp.NewServer(implementation, &mcp.ServerOptions{Instructions: options.Instructions}),
+		_SDK: mcp.NewServer(implementation, sdkOptions),
+	}
+
+	if options.Skills != nil {
+		server._RegisterSkills(options.Skills)
 	}
 
 	server._SDK.AddReceivingMiddleware(server._ErrorMiddleware)

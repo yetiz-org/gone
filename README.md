@@ -18,7 +18,7 @@ The project currently targets Go 1.27.
 channel             Core Channel, Pipeline, Handler, Future, and I/O lifecycle
 ghttp               HTTP server, routing, handler tasks, gzip, logging, SSE, static files
 gws                 WebSocket channel, upgrade processor, and message handler tasks
-gmcp                MCP server that exposes ghttp handler functions as tools
+gmcp                MCP server for ghttp tools and skills
 gtcp                TCP channel and server channel
 gtcp/simpletcp      TCP client/server wrapper with a built-in length-prefixed codec
 gudp                UDP channel and server channel
@@ -370,6 +370,47 @@ if writer, ok := h.RawMode(req, resp, params); ok {
 `Bind` rejects duplicate path-ID placements. `MCPGet` selects `Get` explicitly, so its input may carry only ancestor IDs or no path IDs even when `MCPIndex` is also declared; an index tool cannot carry the endpoint's own ID. The bound node and all supplied path IDs must still match before acceptances or handlers run.
 
 `Bind` panics on an invalid declaration or tag, a duplicate name, or a tool that `Options.Allows` rejects. The HTTP method decides the tool annotations: GET is read-only, writes are destructive, and PUT and DELETE are idempotent. Every tool is closed-world unless its definition sets `Annotations.OpenWorldHint`, which Bind keeps for a tool whose effects reach external systems; Bind replaces every other annotation. Only GET polls again on `202 Accepted`. A failed call is a result with `isError` whose only content is the text of one error object, without `structuredContent`, because a client may validate structured content against the output schema even for an error. The error object always has a `category` from the HTTP status: `permission_denied` (401, 403), `not_found` (404), `conflict` (409), `temporarily_unavailable` (429, 503, 529), `invalid_argument` (other 4xx and input validation), or `internal_error`. When the error response body is a JSON object, the object also keeps its six-digit string `error_code` as `code` and its string `title` and `detail`, the fields of `erresponse.DefaultErrorResponse` that identify the error to a client and an end user, such as `{"error":{"category":"invalid_argument","code":"400103","title":"...","detail":"..."}}`; nothing else of the body is returned. JSON-RPC errors keep their code with a fixed message and carry only `{"category":...}` as data. The MCP header mismatch (-32020), missing client capabilities (-32021), and unsupported protocol version (-32022) errors are `invalid_argument`; the last two also keep the `requiredCapabilities` object or the `supported` and `requested` versions the specification requires, so a client can retry. `Options.Gateway` lists only its public tools plus `tools` (discovery, including one tool's input and output schemas) and `query` (call by name); `query` is open-world when any hidden tool is. `Caller.ToolVisible`, when set, filters `tools/list` per request to the bound tools it shows and marks the list cache scope `private`; with `Options.Gateway` it filters the listed public tools and the tools found by `tools`. It does not authorize calls: `tools/call` and `query` still forward every bound tool for the REST route to authorize. Path IDs use the default node-name parameter keys; routes with custom `{param}` or `:param_id` names are not supported.
+
+### MCP Skills
+
+Set `Options.Skills` to publish the MCP Skills extension alongside tools. With a trusted directory containing
+`skills/invoice-export/SKILL.md` and `skills/invoice-export/references/format.md`, configure the server as follows.
+
+```go
+server := gmcp.New(&mcp.Implementation{Name: "app", Version: "1.0.0"}, gmcp.Options{
+    Skills: &gmcp.Skills{
+        DirectoryRead: true,
+        Groups: []gmcp.SkillGroup{
+            {Name: "billing", Source: gmcp.SkillFS(os.DirFS("skills")), TTL: 5 * time.Minute},
+        },
+    },
+})
+```
+
+Clients discover `skill://invoice-export/SKILL.md` with `skills/list`, fetch its manifest with `skills/get`, and
+read the listed URIs with `resources/read`. Each manifest includes byte lengths and SHA-256 digests for its entire
+subtree, including nested skills. `DirectoryRead` enables `resources/directory/read` for immediate children, starting
+at `skill://invoice-export`. Both listings return a single page and reject nonempty cursors.
+
+The group name stays internal. Set `Caller.SkillVisible` on every request to authorize groups for the authenticated
+caller. It controls all four methods and marks cache hints private. **Nil allows every group.** The list uses the
+shortest visible group TTL. A zero TTL means immediately stale.
+
+Different groups can publish the same skill name with different instructions, files, and digests. For example,
+if groups A and B both publish `invoice-export`, a caller who can see only B gets B's version. If both groups are
+visible, the first group in `Skills.Groups` supplies the entire skill. Missing files and directories never fall
+back to another group. This applies to both static and live groups.
+
+Skill names must be unique within each group, including nested skills. `New` snapshots static groups and panics
+on duplicate names within a group, invalid configuration, invalid manifests, or files exceeding the response budget.
+Each top-level directory must have a `SKILL.md` whose YAML frontmatter includes a matching `name` and a
+`description`. `SkillFS` skips dot entries and rejects symlinks.
+Keep each skill within the SDK baseline of 512 files and 16 MiB total.
+
+For generated content, implement `SkillSource.Paths` and `Read` and set `Live: true`. Only listed paths can be read.
+Within a live group, discovery keeps the first declaration in sorted directory order and skips later duplicates.
+An invalid manifest still reserves its name. Live manifests carry digests. If a later read differs, refresh the
+manifest before using the content. With any live group, all four methods share `MaxConcurrentCalls` with tool calls.
 
 ## TCP
 
