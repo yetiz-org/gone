@@ -3,10 +3,10 @@ module github.com/yetiz-org/gone
 go 1.27.0
 
 require (
-	github.com/google/jsonschema-go v0.4.3
+	github.com/google/jsonschema-go v0.4.4
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3
-	github.com/modelcontextprotocol/go-sdk v1.8.0
+	github.com/modelcontextprotocol/go-sdk v1.9.1-0.20261218133218-508fb6849e4c
 	github.com/stretchr/testify v1.11.1
 	github.com/tdewolff/minify/v2 v2.24.0
 	github.com/yetiz-org/goth-base62 v1.2.0
